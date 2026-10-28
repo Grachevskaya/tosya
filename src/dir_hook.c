@@ -161,6 +161,15 @@ static bool g_dir_pinned;
 static DEFINE_MUTEX(g_dir_lock);
 static DECLARE_RWSEM(g_dir_sem);
 
+/*
+ * The (caller, target uid) pairs the policy stream carried. They are what "hidden from a caller" means,
+ * so the directory half derives from them the names that are only about a uid: a cgroup lists a running
+ * package as uid_<n>, and that name has to answer as absent for the callers that hide n. Deriving them
+ * here keeps one source of truth -- a second half that had to publish them could drift from the policy.
+ */
+static u32 *g_uid_pairs;
+static u32 g_uid_pairs_n;
+
 static struct dir_stage *g_dir_stage;
 static u32 g_dir_stage_n, g_dir_stage_cap;
 static u8 *g_dir_stage_names;
@@ -1134,6 +1143,61 @@ int tosya_dir_name_add(u32 op, u32 caller, const u8 *name, u32 len)
 	return dir_stage_add(app, name, len);
 }
 
+/* "uid_<decimal>": the name a cgroup gives the directory of one uid. */
+static u32 dir_uid_name(u32 uid, u8 *out)
+{
+	u8 digits[10];
+	u32 n = 0, i;
+
+	do {
+		digits[n++] = (u8)('0' + (uid % 10u));
+		uid /= 10u;
+	} while (uid != 0u && n < sizeof(digits));
+	out[0] = 'u';
+	out[1] = 'i';
+	out[2] = 'd';
+	out[3] = '_';
+	for (i = 0; i < n; i++)
+		out[4 + i] = digits[n - 1u - i];
+	return 4u + n;
+}
+
+/* Stage the names a hidden uid owns outside the data trees, from the pairs the policy carried. */
+static void dir_stage_uid_names(void)
+{
+	u32 i;
+
+	for (i = 0; i + 1u < g_uid_pairs_n; i += 2u) {
+		u8 name[16];
+		u32 app, len;
+
+		if (dir_caller_app_of(g_uid_pairs[i], &app) != 0)
+			continue;
+		len = dir_uid_name(g_uid_pairs[i + 1u], name);
+		(void)dir_stage_add(app, name, len);
+	}
+}
+
+/**
+ * tosya_dir_uid_pairs - keep the pairs the policy stream carried.
+ * @pairs: caller uid and target uid, two words per pair
+ * @words: how many words
+ */
+void tosya_dir_uid_pairs(const u32 *pairs, u32 words)
+{
+	u32 *copy = NULL;
+
+	if (pairs != NULL && words != 0u) {
+		copy = kvzalloc((size_t)words * sizeof(u32), GFP_KERNEL);
+		if (copy == NULL)
+			return;
+		memcpy(copy, pairs, (size_t)words * sizeof(u32));
+	}
+	kvfree(g_uid_pairs);
+	g_uid_pairs = copy;
+	g_uid_pairs_n = copy != NULL ? words : 0u;
+}
+
 int tosya_dir_names_apply(void)
 {
 	/*
@@ -1143,6 +1207,7 @@ int tosya_dir_names_apply(void)
 	 * device-encrypted tree stayed unprotected while the credential-encrypted one did not.
 	 */
 	tosya_dir_refresh();
+	dir_stage_uid_names();
 	return dir_names_apply();
 }
 

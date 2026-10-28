@@ -192,6 +192,7 @@ struct qstr;
  * with conditional selects. The length is not touched: the stored mask has the
  * name's length.
  */
+void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
 bool tosya_dir_walk_last(const struct qstr *last, const u8 **mask_bytes,
 			 u32 *mask_hash);
 u32 tosya_dir_name_count(void);

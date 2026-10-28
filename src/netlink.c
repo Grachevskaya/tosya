@@ -319,6 +319,8 @@ static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 	mutex_unlock(&g_stream_lock);
 
 	if (kind == KAUX_KIND_POLICY) {
+		/* The directory half derives the uid names from the same pairs, so it is handed them here. */
+		tosya_dir_uid_pairs(g_policy, words);
 		policy_apply(g_policy, words / 2u);
 	} else if (kind == KAUX_KIND_APKS) {
 		u32 left = tosya_apk_stream_finish();

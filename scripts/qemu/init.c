@@ -178,6 +178,55 @@ static int push_names(const char *const *names, const unsigned int *callers,
 	return 0;
 }
 
+/*
+ * A policy stream: the (caller, target uid) pairs, two words each. The directory half derives the uid
+ * names from them; nothing else about the stream changes.
+ */
+static int push_policy(const unsigned int *pairs, int npairs)
+{
+	unsigned char blob[8192];
+	unsigned int count = (unsigned int)npairs;
+	unsigned int kind = 0u; /* KAUX_KIND_POLICY */
+	char reply[256];
+	int at = 4;
+	int got;
+
+	/*
+	 * One record is {op, caller, target, flags}, sixteen bytes: the kernel appends caller and target to
+	 * its pair buffer and hands the flattened pairs to both halves.
+	 */
+	memcpy(blob, &count, 4);
+	for (int i = 0; i < npairs; i++) {
+		unsigned int op = 0u; /* KAUX_OP_ADD */
+		unsigned int flags = 0u;
+
+		memcpy(blob + at, &op, 4);
+		at += 4;
+		memcpy(blob + at, &pairs[i * 2], 4);
+		at += 4;
+		memcpy(blob + at, &pairs[i * 2 + 1], 4);
+		at += 4;
+		memcpy(blob + at, &flags, 4);
+		at += 4;
+	}
+	send_cmd(CMD_BEGIN, &kind, 4);
+	got = recv_into(reply, sizeof(reply));
+	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
+	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
+		return -1;
+	send_cmd(CMD_BATCH, blob, at);
+	got = recv_into(reply, sizeof(reply));
+	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
+	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
+		return -1;
+	send_cmd(CMD_END, NULL, 0);
+	got = recv_into(reply, sizeof(reply));
+	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
+	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
+		return -1;
+	return 0;
+}
+
 static int push_adds(const struct rec *recs, int n, const char *const *paths)
 {
 	char blob[8192];
@@ -443,6 +492,7 @@ int main(void)
 	mkdir("/work/data/user", 0771);
 	mkdir("/work/data/user/0", 0771);
 	mkdir("/work/data/user/0/com.hidden.one", 0700);
+	mkdir("/work/data/user/0/com.hidden.one/child", 0700);
 	mkdir("/work/data/user/0/com.hidden.two", 0700);
 	mkdir("/work/data/user/0/com.visible.one", 0700);
 	mkdir("/work/data/user_de", 0771);
@@ -663,7 +713,7 @@ int main(void)
 			 * numbers, and the median of the rounds is what the verdict uses.
 			 */
 				{
-					enum { ROUNDS = 21, BATCH = 64 };
+					enum { ROUNDS = 41, BATCH = 128 };
 					unsigned long long sum[3] = { 0, 0, 0 };
 					unsigned long long per[3][ROUNDS];
 					static const char *const path3[3] = {
@@ -728,6 +778,170 @@ int main(void)
 				if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
 					g_fail = 1;
 			}
+		}
+	}
+
+	/*
+	 * The uid half of the same question: a cgroup lists a running package as uid_<n>, and an app zygote
+	 * reaches that listing with search only -- it never needs to read the directory, it asks for names it
+	 * can make up. So the name itself has to answer as absent for the callers that hide that uid.
+	 */
+	mkdir("/sys/fs/cgroup", 0755);
+	if (mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, NULL) != 0)
+		printf("init: cgroup2 mount: %s\n", strerror(errno));
+	mkdir("/sys/fs/cgroup/apps", 0755);
+	mkdir("/sys/fs/cgroup/apps/uid_10350", 0755);
+	mkdir("/sys/fs/cgroup/apps/uid_10124", 0755);
+	/* A system uid is listed under system/, and its name has no app id in it at all. */
+	mkdir("/sys/fs/cgroup/system", 0755);
+	mkdir("/sys/fs/cgroup/system/uid_999", 0755);
+	/* A second user's app: the uid carries the user id (999), and the name carries the whole uid. */
+	mkdir("/sys/fs/cgroup/apps/uid_99910350", 0755);
+	{
+		static const unsigned int pairs[] = {
+			10000u + 123u,
+			10350u,
+			10000u + 123u,
+			999u,
+			999u * 100000u + 10000u + 123u,
+			999u * 100000u + 10350u,
+		};
+
+		static const char *const one[] = { "com.hidden.one" };
+		static const unsigned int who[] = { 10000u + 123u };
+
+		printf("init: policy push %d\n", push_policy(pairs, 3));
+		/* The set is applied by the names stream: it is where the uid names are derived too. */
+		if (push_names(one, who, 1) != 0)
+			printf("init: names push failed\n");
+	}
+	{
+		pid_t kid = fork();
+
+		if (kid == 0) {
+			struct stat d;
+			unsigned long long t0;
+			int r_hidden, r_visible, r_absent, r_sys;
+
+			if (setuid(10000u + 123u) != 0)
+				_exit(2);
+			/* The tag comes from the transition itself; nothing else names this process. */
+			r_hidden = stat("/sys/fs/cgroup/apps/uid_10350", &d);
+			r_visible = stat("/sys/fs/cgroup/apps/uid_10124", &d);
+			r_absent = stat("/sys/fs/cgroup/apps/uid_99999", &d);
+			{
+				/* Through the hidden directory: the walk has to resolve the name first. */
+				int r_child = stat(
+					"/data/user/0/com.hidden.one/child",
+					&d);
+				int dir_fd = open(
+					"/sys/fs/cgroup/apps/uid_10350",
+					O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+				if (dir_fd >= 0)
+					close(dir_fd);
+				printf("init: through hidden dir: child=%d dirfd=%d(%s)\n",
+				       r_child, dir_fd,
+				       dir_fd >= 0 ? "opened" :
+						     strerror(errno));
+				if (r_child == 0 || dir_fd >= 0)
+					_exit(1);
+			}
+			r_sys = stat("/sys/fs/cgroup/system/uid_999", &d);
+			printf("init: cgroup hidden=%d(%s) visible=%d absent=%d(%s) sysuid=%d(%s)\n",
+			       r_hidden, r_hidden ? strerror(errno) : "visible",
+			       r_visible, r_absent,
+			       r_absent ? strerror(errno) : "visible", r_sys,
+			       r_sys ? strerror(errno) : "visible");
+			if (r_hidden == 0 || r_visible != 0 || r_absent == 0 ||
+			    r_sys == 0)
+				_exit(1);
+
+			{
+				enum { ROUNDS = 41, BATCH = 128 };
+				unsigned long long per[3][ROUNDS];
+				static const char *const p3[3] = {
+					"/sys/fs/cgroup/apps/uid_10350",
+					"/sys/fs/cgroup/apps/uid_10124",
+					"/sys/fs/cgroup/apps/uid_99999",
+				};
+				int r, k, b;
+
+				for (r = 0; r < ROUNDS; r++) {
+					for (k = 0; k < 3; k++) {
+						const int which = (k + r) % 3;
+
+						t0 = now_us();
+						for (b = 0; b < BATCH; b++)
+							(void)stat(p3[which],
+								   &d);
+						per[which][r] = now_us() - t0;
+					}
+				}
+				for (k = 0; k < 3; k++) {
+					int j, a;
+
+					for (j = 1; j < ROUNDS; j++) {
+						const unsigned long long v =
+							per[k][j];
+
+						for (a = j - 1;
+						     a >= 0 && per[k][a] > v;
+						     a--)
+							per[k][a + 1] =
+								per[k][a];
+						per[k][a + 1] = v;
+					}
+					printf("init: cg_%s median %llu us / %d\n",
+					       k == 0 ? "hidden" :
+							(k == 1 ? "visible" :
+								  "absent"),
+					       per[k][ROUNDS / 2], BATCH);
+				}
+			}
+			_exit(0);
+		}
+		if (kid > 0) {
+			int st = 0;
+
+			waitpid(kid, &st, 0);
+			if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+				g_fail = 1;
+		}
+	}
+
+	{
+		/* An untagged task keeps the tree: the hiding is per caller, not a property of the path. */
+		struct stat d;
+		int r_system_side = stat("/sys/fs/cgroup/system/uid_999", &d);
+
+		printf("init: cgroup untagged sees uid_999=%d\n",
+		       r_system_side);
+		if (r_system_side != 0)
+			g_fail = 1;
+	}
+	{
+		pid_t kid = fork();
+
+		if (kid == 0) {
+			struct stat d;
+			int r_other_user;
+
+			if (setuid(999u * 100000u + 10000u + 123u) != 0)
+				_exit(2);
+			r_other_user =
+				stat("/sys/fs/cgroup/apps/uid_99910350", &d);
+			printf("init: cgroup user-999 hidden=%d(%s)\n",
+			       r_other_user,
+			       r_other_user ? strerror(errno) : "visible");
+			_exit(r_other_user == 0 ? 1 : 0);
+		}
+		if (kid > 0) {
+			int st = 0;
+
+			waitpid(kid, &st, 0);
+			if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+				g_fail = 1;
 		}
 	}
 
