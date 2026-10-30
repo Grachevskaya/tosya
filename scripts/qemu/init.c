@@ -1052,6 +1052,114 @@ int main(void)
 	printf("init: after drops: inodes=%u offered=%u updates=%u failed=%u total=%u\n",
 	       inodes, offered, updates, g_failed, g_failed_total);
 
+#ifdef COLLIDE_PROBE
+	/*
+	 * The collision run (scripts/run-collide-qemu.sh): probe.ko found two names of the same
+	 * length with the same full_name_hash() under this parent and wrote them to
+	 * /collide.txt.  Create a real directory with the candidate's bytes, push the other name
+	 * as a hidden name for caller 10123, then ask for the directory as that caller: if the
+	 * fast path compares hash and length only, a name that exists answers ENOENT.
+	 */
+	{
+		char buf[1024];
+		char hidden[64] = { 0 };
+		char cand[64] = { 0 };
+		unsigned int hlen = 0, clen = 0;
+		int fd;
+
+		printf("init: collide: loading /probe.ko\n");
+		load("/probe.ko");
+		fd = open("/collide.txt", O_RDONLY);
+		if (fd < 0) {
+			printf("init: collide: /collide.txt: %s\n",
+			       strerror(errno));
+		} else {
+			int got = read(fd, buf, sizeof(buf) - 1);
+
+			close(fd);
+			if (got > 0) {
+				char *line, *save = NULL;
+
+				buf[got] = '\0';
+				for (line = strtok_r(buf, "\n", &save);
+				     line != NULL;
+				     line = strtok_r(NULL, "\n", &save)) {
+					if (!strncmp(line, "hidden=", 7)) {
+						snprintf(hidden, sizeof(hidden),
+							 "%s", line + 7);
+						hlen = (unsigned int)strlen(
+							hidden);
+					} else if (!strncmp(line,
+							    "candidate=", 10)) {
+						snprintf(cand, sizeof(cand),
+							 "%s", line + 10);
+						clen = (unsigned int)strlen(
+							cand);
+					} else {
+						printf("init: collide: %s\n",
+						       line);
+					}
+				}
+			}
+		}
+		printf("init: collide: hidden=%s(%u) candidate=%s(%u) same=%d\n",
+		       hidden, hlen, cand, clen, strcmp(hidden, cand) == 0);
+		if (hlen != 0 && clen != 0 && strcmp(hidden, cand) != 0) {
+			char path[256];
+			char ctrl[64];
+			const char *one[1] = { hidden };
+			unsigned int who[1] = { 10000u + 123u };
+			struct stat d;
+			int rc, r;
+
+			snprintf(path, sizeof(path), "/sys/fs/cgroup/apps/%s",
+				 cand);
+			snprintf(ctrl, sizeof(ctrl),
+				 "/sys/fs/cgroup/apps/uid_10124");
+			r = mkdir(path, 0755);
+			printf("init: collide: mkdir %s -> %d (%s)\n", path, r,
+			       r ? strerror(errno) : "ok");
+			printf("init: collide: names push -> %d\n",
+			       push_names(one, who, 1));
+			r = stat(path, &d);
+			printf("init: collide: untagged sees candidate=%d (%s)\n",
+			       r, r ? strerror(errno) : "exists");
+			{
+				pid_t kid = fork();
+
+				if (kid == 0) {
+					int r_cand, r_ctrl, r_absent;
+
+					if (setuid(10000u + 123u) != 0)
+						_exit(2);
+					r_cand = stat(path, &d);
+					r_ctrl = stat(ctrl, &d);
+					r_absent = stat(
+						"/sys/fs/cgroup/apps/nosuch.name",
+						&d);
+					printf("init: collide: tagged candidate=%d(%s) control=%d absent=%d(%s)\n",
+					       r_cand,
+					       r_cand ? strerror(errno) :
+							"visible",
+					       r_ctrl, r_absent,
+					       r_absent ? strerror(errno) :
+							  "visible");
+					_exit(r_cand == 0 ? 1 : 0);
+				}
+				if (kid > 0) {
+					int st = 0;
+
+					waitpid(kid, &st, 0);
+					if (!WIFEXITED(st) ||
+					    WEXITSTATUS(st) != 0)
+						g_fail = 1;
+				}
+			}
+			(void)rc;
+		}
+	}
+#endif
+
 out:
 	printf("init: done, %d errors\n", atomic_load(&g_errors));
 	sync();

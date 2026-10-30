@@ -123,6 +123,11 @@ struct dir_names {
  * nd->last.hash when the walk hook runs. It is per parent because the salt is, and it is built at
  * publication, so a query compares the number the kernel computed instead of hashing the name again:
  * nothing in the fast path depends on how long the name is.
+ *
+ * It is one allocation: the header, the pair table, the cold path's mask table and both hash arrays sit
+ * behind the pointers below and are released with the header, after a grace period. A reader takes the
+ * pointer with rcu_dereference() inside rcu_read_lock() and reads the arrays through it, so the arrays
+ * have to outlive exactly what the header does.
  */
 struct dir_index {
 	const struct dir_names *set;
@@ -359,15 +364,17 @@ static u32 dir_vfs_hash(const struct dentry *parent, const u8 *name, u32 len)
 	return full_name_hash(parent, (const char *)name, len);
 }
 
+/*
+ * Release a published index after a grace period. The arrays are what a reader inside
+ * rcu_read_lock() is looking at (ix->pair, ix->name_hash, ix->mask_hash), so they cannot be freed with
+ * the publication that replaces them: every names stream application replaces the index of every
+ * parent, and a walk that took the pointer a moment earlier is still reading it. One kvfree_rcu()
+ * releases the header and the arrays, because they are one allocation.
+ */
 static void dir_index_free(struct dir_index *ix)
 {
-	if (ix == NULL)
-		return;
-	kvfree(ix->pair);
-	kvfree(ix->mask_slot);
-	kvfree(ix->name_hash);
-	kvfree(ix->mask_hash);
-	kfree_rcu(ix, rcu);
+	if (ix != NULL)
+		kvfree_rcu(ix, rcu);
 }
 
 /* The entry this caller hides, probed a fixed number of times like the set probe it replaces. */
@@ -419,37 +426,35 @@ static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len)
 	return DIR_HIT_NONE;
 }
 
-/* Build one parent's index of @set. Everything here runs at publication, never in a query. */
-static struct dir_index *dir_index_build(const struct dir_names *set,
-					 const struct dentry *parent)
+/*
+ * How many (caller, name) pairs the published set holds. A pair is what the index answers, so this -- not
+ * the number of distinct names -- is what sizes it: a policy names a few uids and hides each of them from
+ * many callers, and a table sized by the names would answer for a prefix of the pairs and drop the rest.
+ */
+static u32 dir_pair_count(const struct dir_names *s)
 {
-	struct dir_index *ix;
-	const u32 nent = set->nent;
-	const u32 need = nent * 4u > DIR_PAIR_PROBES * 2u ?
-				 nent * 4u :
-				 DIR_PAIR_PROBES * 2u;
-	u32 bits = 4, slots, i;
+	const u32 slots = 1u << s->pair_bits;
+	u32 i, n = 0;
 
-	while ((1u << bits) < need && bits < 20)
-		bits++;
-	slots = 1u << bits;
-	ix = kvzalloc(sizeof(*ix), GFP_KERNEL);
-	if (ix == NULL)
-		return NULL;
-	ix->set = set;
-	ix->nent = nent;
-	ix->bits = bits;
-	ix->pair = kvcalloc(slots, sizeof(u32), GFP_KERNEL);
-	ix->mask_slot = kvcalloc(slots, sizeof(u32), GFP_KERNEL);
-	ix->name_hash =
-		kvcalloc(nent != 0u ? nent : 1u, sizeof(u32), GFP_KERNEL);
-	ix->mask_hash =
-		kvcalloc(nent != 0u ? nent : 1u, sizeof(u32), GFP_KERNEL);
-	if (ix->pair == NULL || ix->mask_slot == NULL ||
-	    ix->name_hash == NULL || ix->mask_hash == NULL) {
-		dir_index_free(ix);
-		return NULL;
-	}
+	for (i = 0; i < slots; i++)
+		n += s->pair[i] != 0u;
+	return n;
+}
+
+/*
+ * Lay @set out in @ix: one slot per pair, and every hash(M) in the cold path's table. False means this
+ * table cannot hold them within the fixed DIR_PAIR_PROBES run a query makes, and the caller builds a
+ * larger one. A pair is never dropped: a parent without an index hides nothing, while a parent whose
+ * index lost a pair would hide that name from the callers that fit and show it to the ones that did not.
+ */
+static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
+			   const struct dentry *parent)
+{
+	const u32 nent = set->nent;
+	const u32 slots = 1u << ix->bits;
+	const u32 slot_mask = slots - 1u;
+	u32 i;
+
 	for (i = 0; i < nent; i++) {
 		const struct dir_ent *e = &set->ent[i];
 		u32 pos, probe;
@@ -458,14 +463,16 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 			dir_vfs_hash(parent, set->arena + e->name_off, e->len);
 		ix->mask_hash[i] =
 			dir_vfs_hash(parent, set->arena + e->mask_off, e->len);
-		pos = dir_mix64(ix->mask_hash[i]) & (slots - 1u);
+		pos = dir_mix64(ix->mask_hash[i]) & slot_mask;
 		for (probe = 0; probe < slots; probe++) {
 			if (ix->mask_slot[pos] == 0u) {
 				ix->mask_slot[pos] = i + 1u;
 				break;
 			}
-			pos = (pos + 1u) & (slots - 1u);
+			pos = (pos + 1u) & slot_mask;
 		}
+		if (probe == slots)
+			return false;
 	}
 	for (i = 0; i < (1u << set->pair_bits); i++) {
 		const u32 pair = set->pair[i];
@@ -476,19 +483,103 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		app = DIR_PAIR_APP(pair);
 		ent = DIR_PAIR_ENT(pair) - 1u;
 		if (ent >= nent)
-			continue;
+			return false; /* the set disagrees with itself: no index */
 		pos = dir_pair_hash(app, ix->name_hash[ent],
 				    set->ent[ent].len) &
-		      (slots - 1u);
-		for (probe = 0; probe < slots; probe++) {
+		      slot_mask;
+		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
 			if (ix->pair[pos] == 0u) {
-				ix->pair[pos] = DIR_PAIR_MAKE(app, ent + 1u);
+				ix->pair[pos] = pair;
 				break;
 			}
-			pos = (pos + 1u) & (slots - 1u);
+			pos = (pos + 1u) & slot_mask;
 		}
+		if (probe == DIR_PAIR_PROBES)
+			return false;
 	}
-	return ix;
+	/*
+	 * Proven against the query, not assumed to agree with it: every slot the table holds is asked for
+	 * from the place a query starts at, with the number a query has (the VFS hash the walk already
+	 * computed), and has to answer inside the one fixed run.
+	 */
+	for (i = 0; i < slots; i++) {
+		const u32 pair = ix->pair[i];
+		u32 ent, pos, probe;
+
+		if (pair == 0u)
+			continue;
+		ent = DIR_PAIR_ENT(pair) - 1u;
+		pos = dir_pair_hash(DIR_PAIR_APP(pair), ix->name_hash[ent],
+				    set->ent[ent].len) &
+		      slot_mask;
+		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
+			if (ix->pair[pos] == pair)
+				break;
+			pos = (pos + 1u) & slot_mask;
+		}
+		if (probe == DIR_PAIR_PROBES)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Build one parent's index of @set. Everything here runs at publication, never in a query.
+ *
+ * Sized from the pairs and filled to at most a quarter, so a pair sits a probe or two from where a query
+ * starts and the sixteen-probe run a query always makes is a bound that holds for every pair. A table
+ * that cannot be built -- a pair outside that run, or an allocation that fails -- leaves the parent with
+ * no index: every name is answered by the filesystem there, which is the only alternative to answering
+ * for all of them, and it is what makes the publication fail open instead of half open.
+ */
+static struct dir_index *dir_index_build(const struct dir_names *set,
+					 const struct dentry *parent)
+{
+	const u32 nent = set->nent;
+	const u32 npairs = dir_pair_count(set);
+	const u32 need = npairs * 4u > DIR_PAIR_PROBES * 2u ?
+				 npairs * 4u :
+				 DIR_PAIR_PROBES * 2u;
+	const size_t hashes = (size_t)(nent != 0u ? nent : 1u) * sizeof(u32);
+	u32 bits;
+
+	for (bits = 4; bits < 20 && (1u << bits) < need; bits++)
+		;
+	for (; bits <= 20; bits++) {
+		const u32 slots = 1u << bits;
+		struct dir_index *ix;
+		u8 *p;
+		size_t total;
+
+		/*
+		 * One allocation: the header, then the two tables and the two
+		 * hash arrays a reader reaches through it.
+		 */
+		total = sizeof(*ix) + 8u;
+		total += (size_t)slots * sizeof(u32) + 8u;
+		total += (size_t)slots * sizeof(u32) + 8u;
+		total += hashes + 8u;
+		total += hashes + 8u;
+		ix = kvzalloc(total, GFP_KERNEL);
+		if (ix == NULL)
+			return NULL;
+		p = DIR_ALIGN((u8 *)ix + sizeof(*ix));
+		ix->pair = (u32 *)p;
+		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
+		ix->mask_slot = (u32 *)p;
+		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
+		ix->name_hash = (u32 *)p;
+		p = DIR_ALIGN(p + hashes);
+		ix->mask_hash = (u32 *)p;
+		ix->set = set;
+		ix->nent = nent;
+		ix->bits = bits;
+		if (dir_index_fill(ix, set, parent))
+			return ix;
+		/* Never published, so no reader can hold it: no grace period to wait for. */
+		kvfree(ix);
+	}
+	return NULL;
 }
 
 /* Publish a new index for every registered parent; called with g_dir_sem held for writing. */
@@ -503,6 +594,10 @@ static void dir_guards_index(struct dir_names *set)
 		if (g == NULL)
 			continue;
 		ix = set != NULL ? dir_index_build(set, g->dentry) : NULL;
+		if (set != NULL && ix == NULL)
+			pr_warn_once(
+				"tosya: inode %llu has no name index; it hides nothing\n",
+				(unsigned long long)g->ino);
 		old = rcu_dereference_protected(g->idx,
 						lockdep_is_held(&g_dir_sem));
 		rcu_assign_pointer(g->idx, ix);
@@ -971,7 +1066,7 @@ static int dir_names_apply(void)
 
 static void dir_guard_remove_all(void)
 {
-	struct dir_names *old, *retired;
+	struct dir_names *old;
 	u32 i, n;
 
 	down_write(&g_dir_sem);
@@ -994,22 +1089,21 @@ static void dir_guard_remove_all(void)
 		old->retired = g_dir_retired;
 		g_dir_retired = old;
 	}
-	retired = g_dir_retired;
-	g_dir_retired = NULL;
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
 	/*
 	 * The fast walk enters under RCU, and the replaced lookup is kept out by
-	 * g_dir_sem. One grace period after the count and the set are gone, no
+	 * g_dir_sem, so one grace period after the count and the set are gone no
 	 * reader can still be inside a record.
+	 *
+	 * The sets themselves stay. A walk that has passed the fast hook can still
+	 * be on its way to the slow path with nd->last.name pointing into an arena,
+	 * and lookup_slow() sleeps there: no grace period covers a task that is not
+	 * in a read side. One boot's worth of names is what never reading a freed
+	 * name costs, and a protected parent pins the module, so a running device
+	 * does not reach this teardown at all.
 	 */
 	synchronize_rcu();
-	while (retired != NULL) {
-		struct dir_names *next = retired->retired;
-
-		kvfree(retired);
-		retired = next;
-	}
 	for (i = 0; i < n; i++) {
 		struct dir_guard *g = READ_ONCE(g_dir_guard[i]);
 
@@ -1017,6 +1111,10 @@ static void dir_guard_remove_all(void)
 			continue;
 		iput(g->inode);
 		dput(g->dentry);
+		/*
+		 * The index a lookup could still be reading is waiting for a grace
+		 * period of its own, not freed here.
+		 */
 		dir_index_free(rcu_dereference_protected(
 			g->idx, lockdep_is_held(&g_dir_sem)));
 		kfree(g);

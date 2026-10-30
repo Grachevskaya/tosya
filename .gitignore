@@ -9,6 +9,10 @@ build/
 out/
 dist/
 
+# Python bytecode a script leaves behind: never source, never committed.
+__pycache__/
+*.pyc
+
 # Scratch space for local analysis; nothing here belongs in a commit.
 .scratch/
 /build*/
