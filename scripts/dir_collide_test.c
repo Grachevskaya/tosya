@@ -100,7 +100,8 @@ static inline bool is_err(const void *p)
 	((type *)((char *)(ptr) - offsetof(type, member)))
 
 /* ---- allocation, with one knob: fail the Nth allocation ------------- */
-static long g_alloc_left = -1; /* -1: never fail; 0: fail now; n: fail after n */
+static long g_alloc_left =
+	-1; /* -1: never fail; 0: fail now; n: fail after n */
 static long g_alloc_live;
 
 static int alloc_should_fail(void)
@@ -314,10 +315,9 @@ static inline u64 rol64_k(u64 word, unsigned int shift)
 {
 	return (word << shift) | (word >> (64 - shift));
 }
-#define HASH_MIX(x, y, a)  \
-	(                  \
-		x ^= (a),  \
-		y ^= x, x = rol64_k(x, 12), x += y, y = rol64_k(y, 45), y *= 9)
+#define HASH_MIX(x, y, a)                                                  \
+	(x ^= (a), y ^= x, x = rol64_k(x, 12), x += y, y = rol64_k(y, 45), \
+	 y *= 9)
 static inline u32 fold_hash(u64 x, u64 y)
 {
 	y ^= x * GOLDEN_RATIO_64;
@@ -420,7 +420,7 @@ static const char *link_stub(struct dentry *dentry, struct inode *inode,
 }
 
 /* ---- the filesystem model: it answers by name bytes ------------------ */
-#define FS_MAX 32
+#define FS_MAX 320
 static struct {
 	u8 name[TOSYA_NAME_MAX + 1];
 	u32 len;
@@ -619,8 +619,7 @@ static struct walkres walk_at(int parent, const u8 *name, u32 len, u32 app,
 	r.slow = 1;
 	r.asked_len = last.len;
 	memcpy(r.asked, last.name, last.len);
-	r.rc = g_parent[parent].i_op->lookup(&g_parent[parent], &d, 0) ==
-			       NULL ?
+	r.rc = g_parent[parent].i_op->lookup(&g_parent[parent], &d, 0) == NULL ?
 		       (d.d_inode == NULL ? -ENOENT : 0) :
 		       -EIO;
 	r.orig = g_orig_calls;
@@ -845,7 +844,8 @@ static const char *printable(const u8 *name, u32 len, char *buf)
 	u32 i;
 
 	for (i = 0; i < len; i++)
-		buf[i] = (name[i] >= 0x20 && name[i] < 0x7f) ? (char)name[i] : '?';
+		buf[i] = (name[i] >= 0x20 && name[i] < 0x7f) ? (char)name[i] :
+							       '?';
 	buf[len] = 0;
 	return buf;
 }
@@ -879,8 +879,8 @@ static void scenario_collide_false_positive(void)
 	fs_add(cand, len);
 	printf("csv,collide,hidden=%s,len=%u,candidate=%s,hash=%#x,tried=%ld,rounds=%u,seconds=%.3f,threads=%u\n",
 	       hidden, len, printable(cand, len, pb),
-	       vfs_hash_at(PARENT, (const u8 *)hidden, len), tried, rounds,
-	       sec, g_threads);
+	       vfs_hash_at(PARENT, (const u8 *)hidden, len), tried, rounds, sec,
+	       g_threads);
 	CHECK(vfs_hash_at(PARENT, cand, len) ==
 		      vfs_hash_at(PARENT, (const u8 *)hidden, len),
 	      "the two names share the VFS hash");
@@ -889,11 +889,12 @@ static void scenario_collide_false_positive(void)
 	w = walk((const char *)cand, 123, 0);
 	printf("csv,collide,as-caller=10123,hit=%d,rc=%d,asked_is_mask=%d,fs_has_candidate=%d\n",
 	       w.hit, w.rc, w.mask != NULL, fs_find(cand, len));
-	CHECK(w.hit == 1, "the fast hook treats the candidate as hidden");
-	CHECK(w.rc == -ENOENT,
-	      "a file the filesystem holds answers ENOENT: false positive");
-	CHECK(w.mask != NULL && memcmp(w.asked, w.mask, len) == 0,
-	      "the filesystem was asked for the hidden name's mask");
+	CHECK(w.hit == 0,
+	      "the fast hook does not treat the candidate as hidden");
+	CHECK(w.rc == 0,
+	      "a file the filesystem holds stays visible: no false positive");
+	CHECK(w.mask == NULL && memcmp(w.asked, cand, len) == 0,
+	      "the filesystem was asked for the candidate's own bytes");
 	/* Another caller: same parent, not in the pair set. */
 	w = walk((const char *)cand, 999, 0);
 	printf("csv,collide,as-caller=10999,hit=%d,rc=%d\n", w.hit, w.rc);
@@ -911,8 +912,8 @@ static void scenario_collide_false_positive(void)
 	w = walk((const char *)cand, 999, 0);
 	printf("csv,collide,wildcard,as-caller=10999,hit=%d,rc=%d\n", w.hit,
 	       w.rc);
-	CHECK(w.hit == 1 && w.rc == -ENOENT,
-	      "the wildcard pair hides the candidate from every caller");
+	CHECK(w.hit == 0 && w.rc == 0,
+	      "the wildcard pair does not hide the candidate either");
 }
 
 static void scenario_collide_set_duplicate(void)
@@ -949,6 +950,192 @@ static void scenario_collide_set_duplicate(void)
 	w = walk((const char *)b, 123, 0);
 	printf("csv,dup,walk=b,hit=%d,rc=%d\n", w.hit, w.rc);
 	CHECK(w.hit == 1 && w.rc == -ENOENT, "the second name is still hidden");
+}
+
+/*
+ * The wide key: a hidden name is identified by hash, len, head8 and tail8, not
+ * by the 32-bit hash and length alone.  The construction that used to be a false
+ * positive is asked again, and each of the four values is checked on its own.
+ */
+static void scenario_wide_key(void)
+{
+	const char *hidden = "com.hidden.one";
+	const u32 len = (u32)strlen(hidden);
+	static const struct {
+		const char *name;
+		u32 len;
+	} edges[] = {
+		{ "abcdefgh", 8u },
+		{ "abcdefghi", 9u },
+		{ "abcdefghijklmnop", 16u },
+	};
+	const struct dir_index *ix;
+	struct walkres w;
+	u8 big[TOSYA_NAME_MAX + 1];
+	u8 cand[TOSYA_NAME_MAX + 1];
+	u8 name[TOSYA_NAME_MAX + 1];
+	double sec = 0;
+	long tried = 0;
+	u32 rounds = 0;
+	u32 i, j, hit, same_head, same_tail, bad_rc;
+	u32 ent;
+	u64 head, tail;
+	char pb[300];
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	stage(123, hidden);
+	stage(123, "a");
+	stage(123, "abcdefgh");
+	stage(123, "abcdefghi");
+	stage(123, "abcdefghijklmnop");
+	for (i = 0; i < TOSYA_NAME_MAX; i++)
+		big[i] = (u8)('a' + (i % 26));
+	big[TOSYA_NAME_MAX] = 0;
+	CHECK(dir_stage_add(123, big, TOSYA_NAME_MAX) == 0,
+	      "255-byte hidden name staged");
+	CHECK(apply() == 0, "the wide-key set applied");
+	ix = g_dir_guard[0]->idx;
+	CHECK(ix != NULL, "the parent has an index");
+
+	fs_reset();
+	fs_add((const u8 *)hidden, len);
+	fs_add((const u8 *)"a", 1);
+	fs_add((const u8 *)"abcdefgh", 8);
+	fs_add((const u8 *)"abcdefghi", 9);
+	fs_add((const u8 *)"abcdefghijklmnop", 16);
+	fs_add(big, TOSYA_NAME_MAX);
+
+	/* These names exist in the filesystem and must still answer ENOENT. */
+	{
+		const struct {
+			const u8 *name;
+			u32 len;
+		} real[] = {
+			{ (const u8 *)hidden, len },
+			{ (const u8 *)"a", 1u },
+			{ (const u8 *)"abcdefgh", 8u },
+			{ (const u8 *)"abcdefghi", 9u },
+			{ (const u8 *)"abcdefghijklmnop", 16u },
+			{ big, TOSYA_NAME_MAX },
+		};
+
+		for (j = 0; j < sizeof(real) / sizeof(real[0]); j++) {
+			w = walk_at(PARENT, real[j].name, real[j].len, 123, 0);
+			printf("csv,widekey,hidden=%s,len=%u,hit=%d,rc=%d\n",
+			       printable(real[j].name, real[j].len, pb),
+			       real[j].len, w.hit, w.rc);
+			CHECK(w.hit == 1 && w.rc == -ENOENT,
+			      "a real hidden name is hidden");
+		}
+	}
+
+	/* The old construction: same VFS hash and length, different bytes. */
+	CHECK(find_collision(PARENT, (const u8 *)hidden, len, cand, g_threads,
+			     &sec, &tried, &rounds) == 0,
+	      "a same-length, same-hash candidate exists");
+	fs_add(cand, len);
+	w = walk((const char *)cand, 123, 0);
+	printf("csv,widekey,collision,candidate=%s,len=%u,hash=%#x,tried=%ld,rounds=%u,seconds=%.3f,hit=%d,rc=%d,same_hash=1,same_len=1,same_head8=%d,same_tail8=%d\n",
+	       printable(cand, len, pb), len, vfs_hash_at(PARENT, cand, len),
+	       tried, rounds, sec, w.hit, w.rc,
+	       dir_head8(cand, len) == dir_head8((const u8 *)hidden, len),
+	       dir_tail8(cand, len) == dir_tail8((const u8 *)hidden, len));
+	CHECK(w.hit == 0 && w.rc == 0,
+	      "the collision candidate is visible, not hidden");
+
+	/*
+	 * Ask the index directly with the entry's own hash and length and one edge
+	 * changed: that is the case a name could reach if the hash and the other
+	 * edge matched, and every one of the four has to be load-bearing.
+	 */
+	ent = DIR_HIT_NONE;
+	head = dir_head8((const u8 *)hidden, len);
+	tail = dir_tail8((const u8 *)hidden, len);
+	for (i = 0; i < ix->nent; i++)
+		if (dir_key_hash(&ix->name_key[i]) ==
+			    vfs_hash_at(PARENT, (const u8 *)hidden, len) &&
+		    dir_key_len(&ix->name_key[i]) == len &&
+		    ix->name_key[i].head8 == head &&
+		    ix->name_key[i].tail8 == tail) {
+			ent = i;
+			break;
+		}
+	CHECK(ent != DIR_HIT_NONE, "the hidden name has an entry");
+	CHECK(dir_index_hidden(ix, 123, dir_key_hash(&ix->name_key[ent]), len,
+			       head, tail) == ent,
+	      "all four values select the entry");
+	CHECK(dir_index_hidden(ix, 123, dir_key_hash(&ix->name_key[ent]), len,
+			       head ^ 1u, tail) == DIR_HIT_NONE,
+	      "the same hash, len and tail8 but another head8 is not the entry");
+	CHECK(dir_index_hidden(ix, 123, dir_key_hash(&ix->name_key[ent]), len,
+			       head, tail ^ 1u) == DIR_HIT_NONE,
+	      "the same hash, len and head8 but another tail8 is not the entry");
+	CHECK(dir_index_mask(ix, dir_key_hash(&ix->mask_key[ent]), len,
+			     ix->mask_key[ent].head8,
+			     ix->mask_key[ent].tail8) == ent,
+	      "the cold path's four values select the mask entry");
+	CHECK(dir_index_mask(ix, dir_key_hash(&ix->mask_key[ent]), len,
+			     ix->mask_key[ent].head8 ^ 1u,
+			     ix->mask_key[ent].tail8) == DIR_HIT_NONE,
+	      "the cold path does not find a mask by hash and len alone");
+	CHECK(dir_index_mask(ix, dir_key_hash(&ix->mask_key[ent]), len,
+			     ix->mask_key[ent].head8,
+			     ix->mask_key[ent].tail8 ^ 1u) == DIR_HIT_NONE,
+	      "the cold path does not find a mask by hash, len and head8 alone");
+
+	/* 30 names with the same head8 and another tail8. */
+	hit = same_head = same_tail = bad_rc = 0;
+	for (i = 0; i < 30u; i++) {
+		memcpy(name, hidden, len);
+		name[len - 1u] = (u8)('A' + i);
+		same_head += dir_head8(name, len) == head;
+		same_tail += dir_tail8(name, len) == tail;
+		fs_add(name, len);
+		w = walk_at(PARENT, name, len, 123, 0);
+		hit += w.hit;
+		bad_rc += w.rc != 0;
+	}
+	printf("csv,widekey,same-head8,count=30,hit=%u,rc_nonzero=%u,same_head8=%u,same_tail8=%u\n",
+	       hit, bad_rc, same_head, same_tail);
+	CHECK(hit == 0 && bad_rc == 0 && same_head == 30u && same_tail == 0u,
+	      "sharing head8 with the hidden name does not hide a name");
+
+	/* 30 names with the same tail8 and another head8. */
+	hit = same_head = same_tail = bad_rc = 0;
+	for (i = 0; i < 30u; i++) {
+		memcpy(name, hidden, len);
+		name[0] = (u8)('A' + i);
+		same_head += dir_head8(name, len) == head;
+		same_tail += dir_tail8(name, len) == tail;
+		fs_add(name, len);
+		w = walk_at(PARENT, name, len, 123, 0);
+		hit += w.hit;
+		bad_rc += w.rc != 0;
+	}
+	printf("csv,widekey,same-tail8,count=30,hit=%u,rc_nonzero=%u,same_head8=%u,same_tail8=%u\n",
+	       hit, bad_rc, same_head, same_tail);
+	CHECK(hit == 0 && bad_rc == 0 && same_tail == 30u && same_head == 0u,
+	      "sharing tail8 with the hidden name does not hide a name");
+
+	/* len 8, 9 and 16: both edges are full words, and 9 splits head/tail. */
+	for (j = 0; j < sizeof(edges) / sizeof(edges[0]); j++) {
+		const u8 *base = (const u8 *)edges[j].name;
+
+		hit = bad_rc = 0;
+		for (i = 0; i < 30u; i++) {
+			memcpy(name, base, edges[j].len);
+			name[edges[j].len - 1u] = (u8)('A' + i);
+			fs_add(name, edges[j].len);
+			w = walk_at(PARENT, name, edges[j].len, 123, 0);
+			hit += w.hit;
+			bad_rc += w.rc != 0;
+		}
+		printf("csv,widekey,boundary,len=%u,count=30,hit=%u,rc_nonzero=%u\n",
+		       edges[j].len, hit, bad_rc);
+		CHECK(hit == 0 && bad_rc == 0,
+		      "a neighbouring name at len 8, 9 or 16 is not hidden");
+	}
 }
 
 u32 g_dir_names_count_for_test(void)
@@ -1009,7 +1196,9 @@ static void scenario_pair_capacity(void)
  */
 static void scenario_capacity_pairs(void)
 {
-	static const u32 shapes[][2] = { { 1u, 200u }, { 5u, 200u }, { 1000u, 3u } };
+	static const u32 shapes[][2] = { { 1u, 200u },
+					 { 5u, 200u },
+					 { 1000u, 3u } };
 	u32 s, i, j;
 
 	setup_parents();
@@ -1052,8 +1241,7 @@ static void scenario_capacity_pairs(void)
 		CHECK(visible == 0, "no pair was dropped");
 		CHECK(slots >= 4u * names * callers,
 		      "the pair table is filled to at most a quarter");
-		CHECK(stray == 0,
-		      "a caller no pair names still sees the name");
+		CHECK(stray == 0, "a caller no pair names still sees the name");
 	}
 	/* The wildcard pair still hides its name from every caller. */
 	dir_stage_reset();
@@ -1129,9 +1317,10 @@ static void scenario_pair_reach(void)
 	 * index is sized from the pairs, proves it for the index too: every published pair
 	 * is asked for here from where a query starts, for several shapes.
 	 */
-	static const char *const names[] = { "com.hidden.one", "uid_10350",
-					     "uid_10124", "com.a", "com.b.c",
-					     "com.long.name.here" };
+	static const char *const names[] = {
+		"com.hidden.one", "uid_10350", "uid_10124",
+		"com.a",	  "com.b.c",   "com.long.name.here"
+	};
 	const u32 nnames = sizeof(names) / sizeof(names[0]);
 	u32 ncalls_set[] = { 1, 4, 16, 64, 200 };
 	u32 c, k, i;
@@ -1162,8 +1351,9 @@ static void scenario_pair_reach(void)
 			pairs++;
 			app = DIR_PAIR_APP(pair);
 			ent = DIR_PAIR_ENT(pair) - 1u;
-			pos = dir_pair_hash(app, ix->name_hash[ent],
-					    g_dir_names->ent[ent].len) &
+			pos = dir_pair_hash(app,
+					    dir_key_hash(&ix->name_key[ent]),
+					    dir_key_len(&ix->name_key[ent])) &
 			      ((1u << ix->bits) - 1u);
 			for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
 				if (ix->pair[pos] == pair) {
@@ -1178,7 +1368,8 @@ static void scenario_pair_reach(void)
 		printf("csv,reach,callers=%u,names=%u,pairs=%u,index_bits=%u,index_slots=%u,unreachable_in_16=%u\n",
 		       ncalls, nnames, pairs, ix->bits, 1u << ix->bits,
 		       missing);
-		CHECK(missing == 0, "every published pair is reachable in 16 probes");
+		CHECK(missing == 0,
+		      "every published pair is reachable in 16 probes");
 	}
 }
 
@@ -1248,23 +1439,32 @@ static void scenario_mask_table(void)
 	CHECK(apply() == 0, "the set applied");
 	ix = g_dir_guard[0]->idx;
 	for (i = 0; i < ix->nent; i++) {
-		u32 got = dir_index_mask(ix, ix->mask_hash[i],
-					 g_dir_names->ent[i].len);
+		u32 got = dir_index_mask(ix, dir_key_hash(&ix->mask_key[i]),
+					 dir_key_len(&ix->mask_key[i]),
+					 ix->mask_key[i].head8,
+					 ix->mask_key[i].tail8);
 
 		if (got != DIR_HIT_NONE)
 			hits++;
 	}
 	printf("csv,masks,nent=%u,found=%d,mask_hash_is_vfs_hash_of_mask=%d\n",
 	       ix->nent, hits,
-	       ix->mask_hash[0] ==
-		       vfs_hash_at(PARENT, g_dir_names->arena +
-						    g_dir_names->ent[0].mask_off,
+	       dir_key_hash(&ix->mask_key[0]) ==
+		       vfs_hash_at(PARENT,
+				   g_dir_names->arena +
+					   g_dir_names->ent[0].mask_off,
 				   g_dir_names->ent[0].len));
 	CHECK(hits == (int)ix->nent, "every stored mask is found by its hash");
-	/* A fabricated name with the same hash and length takes the "mask" branch. */
-	mh = ix->mask_hash[0];
-	CHECK(dir_index_mask(ix, mh, g_dir_names->ent[0].len) != DIR_HIT_NONE,
-	      "hash+len alone select an entry (bytes are not compared)");
+	/* hash(M) and len(M) alone are not the key either: the edges are compared. */
+	mh = dir_key_hash(&ix->mask_key[0]);
+	CHECK(dir_index_mask(ix, mh, dir_key_len(&ix->mask_key[0]),
+			     ix->mask_key[0].head8 ^ 1u,
+			     ix->mask_key[0].tail8) == DIR_HIT_NONE,
+	      "a wrong mask head8 does not select an entry");
+	CHECK(dir_index_mask(ix, mh, dir_key_len(&ix->mask_key[0]),
+			     ix->mask_key[0].head8,
+			     ix->mask_key[0].tail8 ^ 1u) == DIR_HIT_NONE,
+	      "a wrong mask tail8 does not select an entry");
 	/* Both branches ask the filesystem the same thing. */
 	fs_reset();
 	fs_add((const u8 *)hidden, len);
@@ -1277,9 +1477,10 @@ static void scenario_mask_table(void)
 static void scenario_boundaries(void)
 {
 	/*
-	 * len 0, len 255, a name with '/', '.' and '..', and a qstr whose len does not
-	 * match its bytes.  The fast path reads only last->hash and last->len, so a
-	 * lying len cannot make it read past the caller's buffer.
+	 * len 0, len 255, a name with '/', '.' and '..'.  The fast path reads
+	 * min(len, 8) bytes at each end of the qstr, never past either end, so a
+	 * lying len cannot make it read outside the caller's buffer, and len 0
+	 * reads nothing at all.
 	 */
 	u8 big[TOSYA_NAME_MAX + 1];
 	struct walkres w;
@@ -1299,8 +1500,10 @@ static void scenario_boundaries(void)
 	w = walk_at(PARENT, big, TOSYA_NAME_MAX, 123, 0);
 	printf("csv,bound,len=255,hit=%d,rc=%d,asked_len=%u\n", w.hit, w.rc,
 	       w.asked_len);
-	CHECK(w.hit == 1 && w.rc == -ENOENT, "a 255-byte hidden name is hidden");
-	CHECK(w.asked_len == TOSYA_NAME_MAX, "the mask keeps the name's length");
+	CHECK(w.hit == 1 && w.rc == -ENOENT,
+	      "a 255-byte hidden name is hidden");
+	CHECK(w.asked_len == TOSYA_NAME_MAX,
+	      "the mask keeps the name's length");
 	/* len 0: never a LAST_NORM component, and no entry has len 0. */
 	w = walk_at(PARENT, (const u8 *)"", 0, 123, 0);
 	printf("csv,bound,len=0,hit=%d,rc=%d\n", w.hit, w.rc);
@@ -1310,10 +1513,10 @@ static void scenario_boundaries(void)
 	      "dir_stage_add() itself does not judge the bytes");
 	/* ...but tosya_dir_name_add() does; checked by the caller's predicate. */
 	/*
-	 * A qstr whose name pointer is not readable at all: the fast path compares
-	 * hash and len and never dereferences the bytes, so the hook must answer
-	 * without touching them (a fault here would be a crash on a qstr the walk
-	 * has already stopped using).
+	 * A qstr with len 0: both edge reads are over min(0, 8) = 0 bytes, so the
+	 * hook answers without touching the pointer at all.  A non-zero len is
+	 * meant to read its edges, so this is the one length that may sit on an
+	 * unreadable page.
 	 */
 	{
 		long page = sysconf(_SC_PAGESIZE);
@@ -1325,25 +1528,14 @@ static void scenario_boundaries(void)
 
 		CHECK(guard != MAP_FAILED, "a PROT_NONE page is available");
 		last.name = guard;
-		last.len = 14;
+		last.len = 0;
 		last.hash = vfs_hash_at(PARENT, (const u8 *)"com.hidden.one",
 					(u32)strlen("com.hidden.one"));
 		g_dir_test_app = 123;
 		CHECK(tosya_dir_walk_last(&g_pdent[PARENT], &last, &mb, &mh) ==
-			      1,
-		      "hash and len alone select the entry");
-		CHECK(mb != NULL && mb != guard, "the mask replaces the pointer");
-		printf("csv,bound,unreadable_name_ptr,hit=1,mask_ptr_in_arena=%d\n",
-		       mb >= g_dir_names->arena &&
-			       mb < g_dir_names->arena +
-					    g_dir_names->arena_bytes);
-		munmap(guard, (size_t)page);
-		/* And a qstr with a len no entry has: no hit, still no read. */
-		last.name = guard;
-		last.len = 200;
-		CHECK(tosya_dir_walk_last(&g_pdent[PARENT], &last, &mb, &mh) ==
 			      0,
-		      "a len no entry has is not a hit");
+		      "len 0 reads no bytes and matches nothing");
+		munmap(guard, (size_t)page);
 	}
 }
 
@@ -1378,7 +1570,8 @@ static void scenario_alloc_fail(void)
 	 * of publishing a table that lost a pair.
 	 */
 	stage(123, "com.hidden.one");
-	g_alloc_left = 3; /* set, seen table, parent 0's index, then parent 1 fails */
+	g_alloc_left =
+		3; /* set, seen table, parent 0's index, then parent 1 fails */
 	{
 		int rc = apply();
 
@@ -1389,12 +1582,13 @@ static void scenario_alloc_fail(void)
 	}
 	{
 		struct walkres w0 = walk("com.hidden.one", 123, 0);
-		struct walkres w1 = walk_at(PARENT_B, (const u8 *)"com.hidden.one",
-					    14, 123, 0);
+		struct walkres w1 = walk_at(
+			PARENT_B, (const u8 *)"com.hidden.one", 14, 123, 0);
 
 		printf("csv,alloc,one_parent_without_index,parent0_hidden=%d,parent1_hidden=%d\n",
 		       w0.hit, w1.hit);
-		CHECK(w0.hit == 1, "a parent that got its index hides the name");
+		CHECK(w0.hit == 1,
+		      "a parent that got its index hides the name");
 		CHECK(w1.hit == 0,
 		      "a parent without an index hides nothing, not some of it");
 	}
@@ -1479,12 +1673,15 @@ static void *late_reader(void *arg)
 		;
 	/*
 	 * Exactly what dir_index_hidden() reads, one instruction later: the pair table,
-	 * the mask table and both hash arrays.  The writer has published a new set and
-	 * released this index while this read side was open; only the grace period keeps
-	 * the memory here, and ASan is what says whether it did.
+	 * the mask table, both hash arrays and the four edge arrays.  The writer has
+	 * published a new set and released this index while this read side was open;
+	 * only the grace period keeps the memory here, and ASan is what says whether it
+	 * did.
 	 */
-	v = ix->pair[0] ^ ix->mask_slot[0] ^ ix->name_hash[0] ^
-	    ix->mask_hash[0] ^ (u32)ix->nent ^ ix->set->ent[0].len;
+	v = ix->pair[0] ^ ix->mask_slot[0] ^ (u32)ix->name_key[0].hash_len ^
+	    (u32)ix->name_key[0].head8 ^ (u32)ix->name_key[0].tail8 ^
+	    (u32)ix->mask_key[0].hash_len ^ (u32)ix->mask_key[0].head8 ^
+	    (u32)ix->mask_key[0].tail8 ^ (u32)ix->nent;
 	atomic_store(&g_runs_during_read, atomic_load(&g_rcu_runs));
 	rcu_read_unlock();
 	printf("csv,rcu,reader_read=%u\n", (unsigned)v);
@@ -1533,7 +1730,8 @@ static void scenario_flood(void)
 	CHECK(register_all() == 0, "parents registered");
 	for (i = 0; i < n; i++) {
 		snprintf(name, sizeof(name), "com.filler.%05u", i);
-		if (dir_stage_add(123, (const u8 *)name, (u32)strlen(name)) != 0)
+		if (dir_stage_add(123, (const u8 *)name, (u32)strlen(name)) !=
+		    0)
 			break;
 	}
 	CHECK(apply() == 0, "the set applied");
@@ -1612,7 +1810,8 @@ static void scenario_uid_names(void)
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
-	stage(TOSYA_APP_SPAN, "com.hidden.one"); /* the names stream's wildcard record */
+	stage(TOSYA_APP_SPAN,
+	      "com.hidden.one"); /* the names stream's wildcard record */
 	harness_stage_uid_names(pairs, 6);
 	printf("csv,uid,pairs=%u,staged=%u\n", 3u, g_dir_stage_n);
 	CHECK(apply() == 0, "the set applied");
@@ -1623,7 +1822,8 @@ static void scenario_uid_names(void)
 			hidden++;
 	}
 	printf("csv,uid,callers=3,hidden=%u\n", hidden);
-	CHECK(hidden == 3, "every caller that hides the uid sees the name hidden");
+	CHECK(hidden == 3,
+	      "every caller that hides the uid sees the name hidden");
 }
 
 static void scenario_rename_unlink(void)
@@ -1708,16 +1908,19 @@ static void scenario_second_dentry(void)
 static u64 g_hash_salt;
 static void scenario_hash_vector(void)
 {
-	static const char *const vec[] = { "uid_10350", "com.hidden.one", "abc",
-					   "abcdefgh", "com.example.pkg", "a" };
+	static const char *const vec[] = {
+		"uid_10350", "com.hidden.one",	"abc",
+		"abcdefgh",  "com.example.pkg", "a"
+	};
 	u32 k;
 
 	for (k = 0; k < sizeof(vec) / sizeof(vec[0]); k++) {
 		u32 l = (u32)strlen(vec[k]);
 
 		printf("hash,name=%s,len=%u,hash=%#x\n", vec[k], l,
-		       kernel_full_name_hash((const void *)(uintptr_t)g_hash_salt,
-					     (const u8 *)vec[k], l));
+		       kernel_full_name_hash(
+			       (const void *)(uintptr_t)g_hash_salt,
+			       (const u8 *)vec[k], l));
 	}
 }
 
@@ -1729,6 +1932,7 @@ static const struct {
 	{ "second-dentry", scenario_second_dentry },
 	{ "collide-false-positive", scenario_collide_false_positive },
 	{ "collide-set-duplicate", scenario_collide_set_duplicate },
+	{ "wide-key", scenario_wide_key },
 	{ "pair-capacity", scenario_pair_capacity },
 	{ "capacity-matrix", scenario_capacity_matrix },
 	{ "pair-reach", scenario_pair_reach },

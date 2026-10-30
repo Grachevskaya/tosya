@@ -35,7 +35,7 @@ WANTED = (
     ("mask_find_calls", "static u32 dir_index_mask(const struct dir_index *ix,",
      1),
     ("index_build_calls", "static struct dir_index *dir_index_build(", 1),
-    ("index_publish_calls", "dir_vfs_hash(parent, set->arena + e->name_off", 1),
+    ("index_publish_calls", "ix->name_key[i].hash_len =", 1),
 )
 
 

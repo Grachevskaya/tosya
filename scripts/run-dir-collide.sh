@@ -6,6 +6,10 @@
 # full_name_hash() and a filesystem model that answers by name bytes.  Everything is
 # built into build/ only; src/ is not touched.
 #
+# The wide-key scenario is the acceptance run for the 128-bit key: the old
+# same-hash/same-len construction must now be visible, the four values are checked
+# one at a time, and real hidden names at len 1, 8, 9, 14, 16 and 255 still hide.
+#
 # Usage: scripts/run-dir-collide.sh [--quick] [--threads N]
 #   --quick skips the 2^32 collision search and the RCU/lifetime scenarios.
 set -eu
@@ -46,7 +50,7 @@ echo "(pair-capacity and pair-reach assert the design claim and fail: that is fi
 echo " not a broken harness; capacity-matrix has the numbers)"
 for sc in $scenarios; do
   case "$sc" in
-    collide-*) [ "$quick" = 1 ] && continue ;;
+    collide-*|wide-key) [ "$quick" = 1 ] && continue ;;
     rcu-republish|lifecycle) [ "$quick" = 1 ] && continue ;;
   esac
   "$plain" "$sc" --threads "$threads" 2>&1 | sed "s/^/$sc /" || true
@@ -56,6 +60,9 @@ echo
 echo "== the same scenarios under ASan/UBSan (memory faults are the point) =="
 for sc in $scenarios; do
   case "$sc" in
+    # wide-key's collision search is the same one the plain build ran above; under
+    # ASan it would only add minutes, and the wide key reads no memory it owns.
+    wide-key) continue ;;
     collide-*) [ "$quick" = 1 ] && continue ;;
   esac
   # rcu-republish and lifecycle are *expected* to fault: their output is the

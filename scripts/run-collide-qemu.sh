@@ -6,7 +6,9 @@
 #
 # The hash vector the probe prints is compared, value for value, with the host
 # harness's implementation (scripts/dir_collide_test.c), so a collision the host
-# constructs is a collision the kernel sees.
+# constructs is a collision the kernel sees.  That pair is the wide-key assertion:
+# the colliding name must now be visible (its head8/tail8 differ) while the hidden
+# name must answer ENOENT even though a directory with its bytes exists.
 #
 # Usage: scripts/run-collide-qemu.sh [kmi] [clang-dir]
 #   default: android14-6.1 clang-r487747c
@@ -91,5 +93,11 @@ if [ -n "$salt" ]; then
   fi
 fi
 echo
-echo "== the collision"
+echo "== the collision and the wide-key assertion"
 grep -E 'collide: pair|init: collide:' "$root/qemu.log" || true
+if grep -q 'init: collide: wide-key assertion ok' "$root/qemu.log"; then
+  echo "wide-key: PASS (candidate visible, hidden name ENOENT)"
+else
+  echo "wide-key: FAIL (no 'wide-key assertion ok' in $root/qemu.log)" >&2
+  exit 1
+fi

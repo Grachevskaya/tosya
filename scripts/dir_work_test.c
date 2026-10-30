@@ -340,8 +340,11 @@ static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 			break;
 		}
 	}
-	if (ix != NULL && dir_index_mask(ix, dentry->d_name.hash,
-					 dentry->d_name.len) != DIR_HIT_NONE) {
+	if (ix != NULL &&
+	    dir_index_mask(ix, dentry->d_name.hash, dentry->d_name.len,
+			   dir_head8(dentry->d_name.name, dentry->d_name.len),
+			   dir_tail8(dentry->d_name.name,
+				     dentry->d_name.len)) != DIR_HIT_NONE) {
 		d_add(dentry, NULL);
 		return NULL;
 	}

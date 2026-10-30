@@ -17,7 +17,10 @@
  * times for every name, then selects -- with conditional selects, not branches
  * -- the entry's stored mask bytes and precomputed hash(M), or the original
  * bytes and hash. The mask is generated once at publication and kept in the
- * entry; the hook never hashes or builds it.
+ * entry; the hook never hashes or builds it. The probe compares the hash the
+ * VFS already computed, the length, and the name's first and last eight bytes:
+ * the two fixed-size words are what makes a 32-bit hash collision cost another
+ * 96 bits, and reading them is at most eight iterations each, never len.
  *
  * A mask that the dcache does not have takes the ordinary slow path. The
  * replaced ->lookup finds the entry by the dentry's hash and its stored mask
@@ -117,6 +120,20 @@ struct dir_names {
  * what finds it, because each inode has a copy of its own.
  */
 /*
+ * One entry's key. A query compares the hash, the length and the name's first
+ * and last eight bytes; packing them side by side makes one probe load one
+ * fixed-size key. Nothing is folded into a shorter digest: hash, len, head8 and
+ * tail8 are each compared exactly, so a name that shares the 32-bit hash and
+ * length but differs anywhere in the sixteen edge bytes still has to match 128
+ * fixed bits before it is treated as hidden.
+ */
+struct dir_key {
+	u64 hash_len; // (len << 32) | full_name_hash(parent, name)
+	u64 head8; // the name's first eight bytes, little endian
+	u64 tail8; // the name's last eight bytes, little endian
+};
+
+/*
  * One parent's index of the published set.
  *
  * The VFS hashes a name with the directory it is looked up in as salt, and that number is already in
@@ -124,10 +141,10 @@ struct dir_names {
  * publication, so a query compares the number the kernel computed instead of hashing the name again:
  * nothing in the fast path depends on how long the name is.
  *
- * It is one allocation: the header, the pair table, the cold path's mask table and both hash arrays sit
- * behind the pointers below and are released with the header, after a grace period. A reader takes the
- * pointer with rcu_dereference() inside rcu_read_lock() and reads the arrays through it, so the arrays
- * have to outlive exactly what the header does.
+ * It is one allocation: the header, the pair table, the cold path's mask table and the two key arrays
+ * sit behind the pointers below and are released with the header, after a grace period. A reader takes
+ * the pointer with rcu_dereference() inside rcu_read_lock() and reads the arrays through it, so the
+ * arrays have to outlive exactly what the header does.
  */
 struct dir_index {
 	const struct dir_names *set;
@@ -135,8 +152,8 @@ struct dir_index {
 	u32 bits;
 	u32 *pair; // [1 << bits] DIR_PAIR_MAKE(app, entry + 1)
 	u32 *mask_slot; // [1 << bits] entry index + 1
-	u32 *name_hash; // [nent] full_name_hash(parent, name)
-	u32 *mask_hash; // [nent] full_name_hash(parent, mask)
+	struct dir_key *name_key; // [nent] hash, len and both edges
+	struct dir_key *mask_key; // [nent] hash, len and both edges of the mask
 	struct rcu_head rcu;
 };
 
@@ -329,6 +346,68 @@ static u32 dir_mask_hash(const u8 *mask, u32 len)
 }
 
 /*
+ * The first -- or, with @tail, the last -- eight bytes of a name as one
+ * little-endian word. Only min(len, 8) bytes are read, never past either end,
+ * and the loop is bounded by eight rather than by len: a query's work does not
+ * grow with the name. For len <= 8 both ends are the same word, which is what
+ * publication stores in both fields.
+ */
+static u64 dir_edge8(const u8 *name, u32 len, bool tail)
+{
+	const u32 n = len < 8u ? len : 8u;
+	u64 v = 0;
+	u32 i;
+
+	if (tail && len > 8u)
+		name += len - 8u;
+	/*
+	 * A full edge is one load, not eight iterations: with len >= 8 the loop
+	 * below would read exactly these bytes anyway.  The kernel and the host
+	 * tests are little-endian; the loop is the definition the load matches.
+	 */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	if (n == 8u) {
+		memcpy(&v, name, sizeof(v));
+		return v;
+	}
+#endif
+	for (i = 0; i < n; i++)
+		v |= (u64)name[i] << (i * 8u);
+	return v;
+}
+
+static inline u64 dir_head8(const u8 *name, u32 len)
+{
+	return dir_edge8(name, len, false);
+}
+
+static inline u64 dir_tail8(const u8 *name, u32 len)
+{
+	return dir_edge8(name, len, true);
+}
+
+/*
+ * The four values a query compares, with hash and len packed into one word so a
+ * probe loads one fixed-size key instead of reaching through the set for len.
+ * Nothing is hashed together: hash, len, head8 and tail8 are all still compared
+ * exactly, which is what keeps the key 192 bits wide.
+ */
+static inline u64 dir_key_make(u32 hash, u32 len)
+{
+	return ((u64)len << 32) | hash;
+}
+
+static inline u32 dir_key_hash(const struct dir_key *key)
+{
+	return (u32)key->hash_len;
+}
+
+static inline u32 dir_key_len(const struct dir_key *key)
+{
+	return (u32)(key->hash_len >> 32);
+}
+
+/*
  * The cold path's mask table: mask_hash -> entry index + 1. It is not the fast
  * probe run (that one is keyed by the original name), so it only has to find a
  * stored mask quickly. Open addressing, with the table sized above the name
@@ -366,7 +445,7 @@ static u32 dir_vfs_hash(const struct dentry *parent, const u8 *name, u32 len)
 
 /*
  * Release a published index after a grace period. The arrays are what a reader inside
- * rcu_read_lock() is looking at (ix->pair, ix->name_hash, ix->mask_hash), so they cannot be freed with
+ * rcu_read_lock() is looking at (ix->pair, ix->name_key, ix->mask_key), so they cannot be freed with
  * the publication that replaces them: every names stream application replaces the index of every
  * parent, and a walk that took the pointer a moment earlier is still reading it. One kvfree_rcu()
  * releases the header and the arrays, because they are one allocation.
@@ -379,11 +458,12 @@ static void dir_index_free(struct dir_index *ix)
 
 /* The entry this caller hides, probed a fixed number of times like the set probe it replaces. */
 static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
-			    u32 len)
+			    u32 len, u64 head8, u64 tail8)
 {
 	const u32 slot_mask = (1u << ix->bits) - 1u;
 	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
 	const u32 who[2] = { own_app, TOSYA_APP_SPAN };
+	const u64 hash_len = dir_key_make(hash, len);
 	u32 hit = DIR_HIT_NONE;
 	u32 k, i;
 
@@ -394,10 +474,19 @@ static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 			const u32 pair = ix->pair[pos];
 			const u32 live = 0u - (u32)(pair != 0u);
 			const u32 at = (DIR_PAIR_ENT(pair) - 1u) & live;
+			const struct dir_key *key = &ix->name_key[at];
+			/*
+			 * Hash, len, head8 and tail8 are compared exactly. The OR
+			 * of the XORs is zero if and only if all of them are
+			 * equal: this is a zero test, not a digest. No bit is
+			 * discarded, so it cannot introduce a collision.
+			 */
+			const u64 diff = (key->hash_len ^ hash_len) |
+					 (key->head8 ^ head8) |
+					 (key->tail8 ^ tail8);
 			const bool same = (pair != 0u) &
 					  (DIR_PAIR_APP(pair) == who[k]) &
-					  (ix->name_hash[at] == hash) &
-					  (ix->set->ent[at].len == len);
+					  (diff == 0u);
 
 			hit = same ? at : hit;
 			pos = (pos + 1u) & slot_mask;
@@ -407,7 +496,8 @@ static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 }
 
 /* The entry whose stored mask the dentry carries, when the slow path is handed one. */
-static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len)
+static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
+			  u64 head8, u64 tail8)
 {
 	const u32 slot_mask = (1u << ix->bits) - 1u;
 	u32 pos = dir_mix64(hash) & slot_mask;
@@ -415,11 +505,13 @@ static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len)
 
 	for (i = 0; i <= slot_mask; i++) {
 		const u32 cur = ix->mask_slot[pos];
+		const struct dir_key *key;
 
 		if (cur == 0u)
 			return DIR_HIT_NONE;
-		if (ix->mask_hash[cur - 1u] == hash &&
-		    ix->set->ent[cur - 1u].len == len)
+		key = &ix->mask_key[cur - 1u];
+		if (key->hash_len == dir_key_make(hash, len) &&
+		    key->head8 == head8 && key->tail8 == tail8)
 			return cur - 1u;
 		pos = (pos + 1u) & slot_mask;
 	}
@@ -457,13 +549,19 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 
 	for (i = 0; i < nent; i++) {
 		const struct dir_ent *e = &set->ent[i];
+		const u8 *name = set->arena + e->name_off;
+		const u8 *mask = set->arena + e->mask_off;
 		u32 pos, probe;
 
-		ix->name_hash[i] =
-			dir_vfs_hash(parent, set->arena + e->name_off, e->len);
-		ix->mask_hash[i] =
-			dir_vfs_hash(parent, set->arena + e->mask_off, e->len);
-		pos = dir_mix64(ix->mask_hash[i]) & slot_mask;
+		ix->name_key[i].hash_len = dir_key_make(
+			dir_vfs_hash(parent, name, e->len), e->len);
+		ix->name_key[i].head8 = dir_head8(name, e->len);
+		ix->name_key[i].tail8 = dir_tail8(name, e->len);
+		ix->mask_key[i].hash_len = dir_key_make(
+			dir_vfs_hash(parent, mask, e->len), e->len);
+		ix->mask_key[i].head8 = dir_head8(mask, e->len);
+		ix->mask_key[i].tail8 = dir_tail8(mask, e->len);
+		pos = dir_mix64((u32)ix->mask_key[i].hash_len) & slot_mask;
 		for (probe = 0; probe < slots; probe++) {
 			if (ix->mask_slot[pos] == 0u) {
 				ix->mask_slot[pos] = i + 1u;
@@ -484,8 +582,8 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		ent = DIR_PAIR_ENT(pair) - 1u;
 		if (ent >= nent)
 			return false; /* the set disagrees with itself: no index */
-		pos = dir_pair_hash(app, ix->name_hash[ent],
-				    set->ent[ent].len) &
+		pos = dir_pair_hash(app, dir_key_hash(&ix->name_key[ent]),
+				    dir_key_len(&ix->name_key[ent])) &
 		      slot_mask;
 		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
 			if (ix->pair[pos] == 0u) {
@@ -509,8 +607,9 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		if (pair == 0u)
 			continue;
 		ent = DIR_PAIR_ENT(pair) - 1u;
-		pos = dir_pair_hash(DIR_PAIR_APP(pair), ix->name_hash[ent],
-				    set->ent[ent].len) &
+		pos = dir_pair_hash(DIR_PAIR_APP(pair),
+				    dir_key_hash(&ix->name_key[ent]),
+				    dir_key_len(&ix->name_key[ent])) &
 		      slot_mask;
 		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
 			if (ix->pair[pos] == pair)
@@ -540,7 +639,8 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 	const u32 need = npairs * 4u > DIR_PAIR_PROBES * 2u ?
 				 npairs * 4u :
 				 DIR_PAIR_PROBES * 2u;
-	const size_t hashes = (size_t)(nent != 0u ? nent : 1u) * sizeof(u32);
+	const u32 entries = nent != 0u ? nent : 1u;
+	const size_t keys = (size_t)entries * sizeof(struct dir_key);
 	u32 bits;
 
 	for (bits = 4; bits < 20 && (1u << bits) < need; bits++)
@@ -553,13 +653,15 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 
 		/*
 		 * One allocation: the header, then the two tables and the two
-		 * hash arrays a reader reaches through it.
+		 * key arrays a reader reaches through it.  Each key holds the
+		 * hash, the length and both fixed-width edges, so the probe
+		 * does not reach into the set for the length.
 		 */
 		total = sizeof(*ix) + 8u;
 		total += (size_t)slots * sizeof(u32) + 8u;
 		total += (size_t)slots * sizeof(u32) + 8u;
-		total += hashes + 8u;
-		total += hashes + 8u;
+		total += keys + 8u;
+		total += keys + 8u;
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL)
 			return NULL;
@@ -568,9 +670,9 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
 		ix->mask_slot = (u32 *)p;
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
-		ix->name_hash = (u32 *)p;
-		p = DIR_ALIGN(p + hashes);
-		ix->mask_hash = (u32 *)p;
+		ix->name_key = (struct dir_key *)p;
+		p = DIR_ALIGN(p + keys);
+		ix->mask_key = (struct dir_key *)p;
 		ix->set = set;
 		ix->nent = nent;
 		ix->bits = bits;
@@ -652,12 +754,21 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 		return false;
 	rcu_read_lock();
 	ix = rcu_dereference(g->idx);
-	idx = ix != NULL ? dir_index_hidden(ix, app, last->hash, last->len) :
-			   DIR_HIT_NONE;
+	if (ix != NULL) {
+		const u64 head8 = dir_head8(last->name, last->len);
+		const u64 tail8 = last->len > 8u ?
+					  dir_tail8(last->name, last->len) :
+					  head8;
+
+		idx = dir_index_hidden(ix, app, last->hash, last->len, head8,
+				       tail8);
+	} else {
+		idx = DIR_HIT_NONE;
+	}
 	hit = (u32)(idx != DIR_HIT_NONE);
 	if (hit) {
 		*mask_bytes = ix->set->arena + ix->set->ent[idx].mask_off;
-		*mask_hash = ix->mask_hash[idx];
+		*mask_hash = dir_key_hash(&ix->mask_key[idx]);
 	}
 	rcu_read_unlock();
 #ifdef TOSYA_DIR_TEST
@@ -722,11 +833,14 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 	}
 	if (len != 0 && len <= TOSYA_NAME_MAX) {
 		const struct dir_index *ix;
+		const u8 *name = dentry->d_name.name;
 
 		rcu_read_lock();
 		ix = rcu_dereference(g->idx);
 		if (ix != NULL)
-			mask = dir_index_mask(ix, dentry->d_name.hash, len) !=
+			mask = dir_index_mask(ix, dentry->d_name.hash, len,
+					      dir_head8(name, len),
+					      dir_tail8(name, len)) !=
 			       DIR_HIT_NONE;
 		rcu_read_unlock();
 	}
@@ -1164,6 +1278,16 @@ static int dir_register_path(const char *path)
 	if (inode == NULL || !S_ISDIR(inode->i_mode)) {
 		path_put(&p);
 		return -ENOTDIR;
+	}
+	/*
+	 * A caller that can create an entry here could see the answer change for a name it made itself, and a
+	 * name it made itself is the one thing that would let it probe what is hidden. Every parent this module
+	 * protects is root-owned and closed to writing by anyone else; one that is not is refused instead, since
+	 * hiding less is better than answering questions.
+	 */
+	if ((inode->i_mode & S_IWOTH) != 0 || inode->i_uid.val != 0) {
+		path_put(&p);
+		return -EPERM;
 	}
 	down_write(&g_dir_sem);
 	mutex_lock(&g_dir_lock);

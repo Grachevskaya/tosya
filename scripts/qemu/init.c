@@ -1056,9 +1056,11 @@ int main(void)
 	/*
 	 * The collision run (scripts/run-collide-qemu.sh): probe.ko found two names of the same
 	 * length with the same full_name_hash() under this parent and wrote them to
-	 * /collide.txt.  Create a real directory with the candidate's bytes, push the other name
-	 * as a hidden name for caller 10123, then ask for the directory as that caller: if the
-	 * fast path compares hash and length only, a name that exists answers ENOENT.
+	 * /collide.txt.  Create a real directory with each name's bytes, push one as a hidden
+	 * name for caller 10123, then ask for both as that caller.  The candidate must stay
+	 * visible -- its first or last eight bytes differ -- while the hidden name must answer
+	 * ENOENT even though the filesystem holds it.  Hash and length alone used to hide the
+	 * candidate; the two fixed-width edges are what the query now also compares.
 	 */
 	{
 		char buf[1024];
@@ -1106,45 +1108,75 @@ int main(void)
 		       hidden, hlen, cand, clen, strcmp(hidden, cand) == 0);
 		if (hlen != 0 && clen != 0 && strcmp(hidden, cand) != 0) {
 			char path[256];
+			char hpath[256];
 			char ctrl[64];
 			const char *one[1] = { hidden };
 			unsigned int who[1] = { 10000u + 123u };
 			struct stat d;
-			int rc, r;
+			int r;
 
 			snprintf(path, sizeof(path), "/sys/fs/cgroup/apps/%s",
 				 cand);
+			snprintf(hpath, sizeof(hpath), "/sys/fs/cgroup/apps/%s",
+				 hidden);
 			snprintf(ctrl, sizeof(ctrl),
 				 "/sys/fs/cgroup/apps/uid_10124");
 			r = mkdir(path, 0755);
 			printf("init: collide: mkdir %s -> %d (%s)\n", path, r,
 			       r ? strerror(errno) : "ok");
-			printf("init: collide: names push -> %d\n",
-			       push_names(one, who, 1));
+			if (r != 0)
+				g_fail = 1;
+			r = mkdir(hpath, 0755);
+			printf("init: collide: mkdir %s -> %d (%s)\n", hpath, r,
+			       r ? strerror(errno) : "ok");
+			if (r != 0)
+				g_fail = 1;
+			r = push_names(one, who, 1);
+			printf("init: collide: names push -> %d\n", r);
+			if (r != 0)
+				g_fail = 1;
 			r = stat(path, &d);
 			printf("init: collide: untagged sees candidate=%d (%s)\n",
+			       r, r ? strerror(errno) : "exists");
+			r = stat(hpath, &d);
+			printf("init: collide: untagged sees hidden=%d (%s)\n",
 			       r, r ? strerror(errno) : "exists");
 			{
 				pid_t kid = fork();
 
 				if (kid == 0) {
-					int r_cand, r_ctrl, r_absent;
+					int r_cand, r_hidden, r_ctrl, r_absent;
+					int e_hidden, e_absent;
 
 					if (setuid(10000u + 123u) != 0)
 						_exit(2);
+					errno = 0;
 					r_cand = stat(path, &d);
+					errno = 0;
+					r_hidden = stat(hpath, &d);
+					e_hidden = errno;
 					r_ctrl = stat(ctrl, &d);
+					errno = 0;
 					r_absent = stat(
 						"/sys/fs/cgroup/apps/nosuch.name",
 						&d);
-					printf("init: collide: tagged candidate=%d(%s) control=%d absent=%d(%s)\n",
+					e_absent = errno;
+					printf("init: collide: tagged candidate=%d(%s) hidden=%d(%s) control=%d absent=%d(%s)\n",
 					       r_cand,
 					       r_cand ? strerror(errno) :
 							"visible",
+					       r_hidden,
+					       r_hidden ? strerror(e_hidden) :
+							  "visible",
 					       r_ctrl, r_absent,
-					       r_absent ? strerror(errno) :
+					       r_absent ? strerror(e_absent) :
 							  "visible");
-					_exit(r_cand == 0 ? 1 : 0);
+					_exit((r_cand == 0 && r_hidden != 0 &&
+					       e_hidden == ENOENT &&
+					       r_absent != 0 &&
+					       e_absent == ENOENT) ?
+						      0 :
+						      1);
 				}
 				if (kid > 0) {
 					int st = 0;
@@ -1153,9 +1185,10 @@ int main(void)
 					if (!WIFEXITED(st) ||
 					    WEXITSTATUS(st) != 0)
 						g_fail = 1;
+					else
+						printf("init: collide: wide-key assertion ok\n");
 				}
 			}
-			(void)rc;
 		}
 	}
 #endif

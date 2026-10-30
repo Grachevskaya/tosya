@@ -14,9 +14,10 @@
  *      ~2^16-2^20 evaluations), writes them to /collide.txt, and prints them.
  *
  * The init then pushes the first one as a hidden name, creates a real directory
- * with the second one's bytes in the same parent, and asks for it as a tagged
- * caller: if the fast path compares hash and length only, the directory that
- * exists answers ENOENT.
+ * with both names' bytes in the same parent, and asks for them as a tagged
+ * caller.  The colliding second name must stay visible: the fast path compares
+ * head8 and tail8 as well, and 128 fixed bits are not collided by this search.
+ * The first name must answer ENOENT even though its directory exists.
  *
  * Parameters: parent (default /sys/fs/cgroup/apps), len (default 10), count
  * (default 1<<20).
@@ -110,17 +111,17 @@ static int probe_init(void)
 
 	/* The vector the host harness recomputes. */
 	{
-		static const char *const vec[] = { "uid_10350", "com.hidden.one",
-						   "abc", "abcdefgh",
-						   "com.example.pkg", "a" };
+		static const char *const vec[] = {
+			"uid_10350", "com.hidden.one",	"abc",
+			"abcdefgh",  "com.example.pkg", "a"
+		};
 		u32 k;
 
 		for (k = 0; k < ARRAY_SIZE(vec); k++) {
 			u32 l = (u32)strlen(vec[k]);
 
 			pr_info("collide: hash name=%s len=%u hash=%#x\n",
-				vec[k], l,
-				full_name_hash(salt, vec[k], l));
+				vec[k], l, full_name_hash(salt, vec[k], l));
 		}
 	}
 
@@ -180,8 +181,8 @@ static int probe_init(void)
 	out("hash=%#x\n", full_name_hash(salt, (const char *)a, len));
 	out("salt=%#llx\n", (unsigned long long)(uintptr_t)salt);
 	{
-		struct file *f = filp_open(OUT_PATH,
-					   O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		struct file *f =
+			filp_open(OUT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
 		if (!IS_ERR(f)) {
 			(void)kernel_write(f, g_out, g_out_n, &f->f_pos);

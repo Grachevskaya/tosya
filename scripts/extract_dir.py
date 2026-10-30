@@ -22,7 +22,7 @@ NEEDED = ("tosya_lookup", "dir_guard_add_inode", "dir_guard_remove_all",
           "dir_names_apply", "dir_stage_add", "dir_mask_make",
           "dir_vfs_hash(", "dir_index_build(", "dir_index_hidden(",
           "dir_index_mask(", "dir_guards_index(", "tosya_dir_walk_last(",
-          "full_name_hash(", "g->orig->lookup(")
+          "dir_edge8(", "full_name_hash(", "g->orig->lookup(")
 # Gone with the set-wide probe: a query no longer hashes a name or reads its bytes.
 GONE = ("dir_hidden_probe(const struct dir_names", "dir_mask_find(",
         "dir_bytes_eq(", "g_dir_empty_names")

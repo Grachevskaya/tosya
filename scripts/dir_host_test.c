@@ -313,8 +313,11 @@ static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 			ix = guard_index(p);
 			break;
 		}
-	if (ix != NULL && dir_index_mask(ix, dentry->d_name.hash,
-					 dentry->d_name.len) != DIR_HIT_NONE) {
+	if (ix != NULL &&
+	    dir_index_mask(ix, dentry->d_name.hash, dentry->d_name.len,
+			   dir_head8(dentry->d_name.name, dentry->d_name.len),
+			   dir_tail8(dentry->d_name.name,
+				     dentry->d_name.len)) != DIR_HIT_NONE) {
 		d_add(dentry, NULL);
 		return NULL;
 	}
@@ -497,7 +500,9 @@ static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
 	if (h.ix == NULL)
 		return h;
 	h.hash = parent_hash(parent, (const u8 *)name, len);
-	h.idx = dir_index_hidden(h.ix, app, h.hash, len);
+	h.idx = dir_index_hidden(h.ix, app, h.hash, len,
+				 dir_head8((const u8 *)name, len),
+				 dir_tail8((const u8 *)name, len));
 	if (h.idx != DIR_HIT_NONE)
 		h.ent = &h.ix->set->ent[h.idx];
 	return h;
@@ -590,7 +595,8 @@ static void check_matrix(void)
 				      "the parent's index reports the hidden name");
 				if (h.ent == NULL)
 					continue;
-				CHECK(w.hash == h.ix->mask_hash[h.idx],
+				CHECK(w.hash == dir_key_hash(
+							&h.ix->mask_key[h.idx]),
 				      "the qstr hash is this parent's stored hash(M)");
 				CHECK(w.hit == 1,
 				      "a hidden name is substituted by the walk");
@@ -668,7 +674,7 @@ static void check_unconditional(void)
 	CHECK(hc_hidden == 0u && hc_visible == 0u,
 	      "the walk hashes no name on either path");
 	CHECK(hi_hidden == 0u && hi_visible == 0u,
-	      "neither walk visits the name's bytes");
+	      "neither walk hashes the name's bytes");
 	CHECK(hc_hidden == hc_visible && hi_hidden == hi_visible,
 	      "the hidden and ordinary preparations are identical");
 	printf("unconditional,hash_calls,hash_iters\n");
@@ -712,7 +718,7 @@ static void check_mask_lengths(void)
 		      "the walk uses the entry's stored mask_bytes");
 		CHECK(memcmp(w.name, name, len) != 0,
 		      "the mask is not the name");
-		CHECK(w.hash == h.ix->mask_hash[h.idx],
+		CHECK(w.hash == dir_key_hash(&h.ix->mask_key[h.idx]),
 		      "the hash is this parent's stored hash(M)");
 	}
 }
@@ -743,11 +749,12 @@ static void check_hash_from_parent_index(void)
 	walk_one(1, name, &w1, 0);
 	CHECK(w0.hit == 1 && w1.hit == 1,
 	      "the name is hidden through either parent");
-	CHECK(w0.hash == h0.ix->mask_hash[h0.idx],
+	CHECK(w0.hash == dir_key_hash(&h0.ix->mask_key[h0.idx]),
 	      "nd->last.hash is the first parent's stored hash(M)");
-	CHECK(w1.hash == h1.ix->mask_hash[h1.idx],
+	CHECK(w1.hash == dir_key_hash(&h1.ix->mask_key[h1.idx]),
 	      "nd->last.hash is the second parent's stored hash(M)");
-	CHECK(h0.ix->mask_hash[h0.idx] != h1.ix->mask_hash[h1.idx],
+	CHECK(dir_key_hash(&h0.ix->mask_key[h0.idx]) !=
+		      dir_key_hash(&h1.ix->mask_key[h1.idx]),
 	      "the two salts give the same mask different hashes");
 	CHECK(w0.hash == parent_hash(0, w0.name, w0.len),
 	      "the stored value is full_name_hash(parent, M)");
@@ -759,7 +766,8 @@ static void check_hash_from_parent_index(void)
 
 /*
  * The index a parent publishes answers a hit and a miss with the same work: no
- * name is hashed, and dir_index_hidden() always reads both DIR_PAIR_PROBES runs
+ * name is hashed, the first and last eight bytes are read a fixed number of
+ * times, and dir_index_hidden() always reads both DIR_PAIR_PROBES runs
  * (build/dir_work_runs/<scenario>-cold/block.gcov counts those reads per line).
  * An empty set still publishes an index, and a stored mask is found by hash(M)
  * under its own parent and nowhere else.
@@ -786,12 +794,20 @@ static void check_index_cost(void)
 	CHECK(ix0 != NULL && ix1 != NULL, "both parents publish an index");
 	h = guard_hit(0, 123, hit_name, 14);
 	CHECK(h.idx == 0, "the hidden name is found");
-	CHECK(h.hash == ix0->name_hash[0],
+	CHECK(h.hash == dir_key_hash(&ix0->name_key[0]),
 	      "the query hash is the first parent's stored hash(N)");
-	CHECK(dir_index_mask(ix0, ix0->mask_hash[0], 14) == 0,
+	CHECK(dir_index_mask(ix0, dir_key_hash(&ix0->mask_key[0]), 14,
+			     ix0->mask_key[0].head8,
+			     ix0->mask_key[0].tail8) == 0,
 	      "the cold path finds the stored mask by hash(M)");
-	CHECK(dir_index_mask(ix1, ix0->mask_hash[0], 14) == DIR_HIT_NONE,
+	CHECK(dir_index_mask(ix1, dir_key_hash(&ix0->mask_key[0]), 14,
+			     ix0->mask_key[0].head8,
+			     ix0->mask_key[0].tail8) == DIR_HIT_NONE,
 	      "another parent's mask hash finds nothing here");
+	CHECK(dir_index_mask(ix0, dir_key_hash(&ix0->mask_key[0]), 14,
+			     ix0->mask_key[0].head8 ^ 1u,
+			     ix0->mask_key[0].tail8) == DIR_HIT_NONE,
+	      "a wrong mask head8 does not find the mask either");
 	h = guard_hit(0, 123, miss_name, 14);
 	CHECK(h.idx == DIR_HIT_NONE, "the ordinary name is not found");
 	h = guard_hit(0, 124, hit_name, 14);
