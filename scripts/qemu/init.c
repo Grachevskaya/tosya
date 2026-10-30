@@ -501,7 +501,51 @@ int main(void)
 	mkdir("/data", 0755);
 	if (mount("/work/data", "/data", NULL, MS_BIND, NULL) != 0)
 		printf("init: bind /data: %s\n", strerror(errno));
-	load("/tosya.ko");
+	if (!cmdline_has("tosya.noload"))
+		load("/tosya.ko");
+
+	/*
+	 * The ratio a native-root detector reads: syscall 45 is truncate on an unpatched kernel, and the
+	 * two shapes are a long absolute path and an empty one. The point of this module's fast path is
+	 * that it adds nothing that grows with the name, so the ratio must stay where the kernel puts it.
+	 */
+	{
+		char longpath[128];
+		char shortpath[33];
+		enum { ITER = 20000 };
+		unsigned long long tf = 0, te = 0, shortt = 0, freq = 0;
+		unsigned long long a, b, c, d;
+
+		memset(longpath, 'A', sizeof(longpath) - 1);
+		longpath[0] = '/';
+		longpath[sizeof(longpath) - 1] = '\0';
+		memset(shortpath, 'A', sizeof(shortpath) - 1);
+		shortpath[0] = '/';
+		shortpath[sizeof(shortpath) - 1] = '\0';
+		/* The counter the detector reads: a syscall costs a few hundred ticks, not micros. */
+		asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+		syscall(45, longpath, 0x1000);
+		syscall(45, "", 0x1000);
+		syscall(45, shortpath, 0x1000);
+		for (int i = 0; i < ITER; i++) {
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(a));
+			syscall(45, longpath, 0x1000);
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(b));
+			syscall(45, "", 0x1000);
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(c));
+			syscall(45, shortpath, 0x1000);
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(d));
+			tf += b - a;
+			te += c - b;
+			shortt += d - c;
+		}
+		printf("init: sc full=%.3fus empty=%.3fus short=%.3fus ratio=%.2f short_ratio=%.2f\n",
+		       (double)tf / ((double)freq * ITER) * 1e6,
+		       (double)te / ((double)freq * ITER) * 1e6,
+		       (double)shortt / ((double)freq * ITER) * 1e6,
+		       te ? (double)tf / (double)te : 0.0,
+		       te ? (double)shortt / (double)te : 0.0);
+	}
 
 	g_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
 	memset(&sa, 0, sizeof(sa));

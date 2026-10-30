@@ -4,9 +4,10 @@
 scripts/dir_work_test.c is built with --coverage and its counters are reset after the
 name set is installed, so a .gcov file describes the lookups and nothing else. What
 this prints is the handful of lines that answer "how much work": the hash loop,
-the two fixed probe runs inside dir_hidden_probe() (own pair, then wildcard
-pair), the guard scan, the walk preparation and the cold-path mask table, each
-as the number of times that line ran.
+the two runs dir_index_hidden() makes (the caller's own pairs, then the wildcard
+pairs) and the fixed number of slots it reads in each, the guard scan, the walk
+preparation, the per-parent index build and the cold-path mask table, each as the
+number of times that line ran.
 
 Usage: dir_work_gcov.py BLOCK.gcov [--subtract EARLIER.gcov]
 With --subtract, the difference is printed, which is how the second walk of a name is
@@ -22,21 +23,19 @@ WANTED = (
     ("lookup_calls", "static struct dentry *tosya_lookup(struct inode *dir", 1),
     ("hash_calls", "u64 h = 0xcbf29ce484222325ull;", 1),
     ("hash_iters", "while (len--)", 1),
-    ("hidden_calls",
-     "static __attribute__((__noinline__)) u32 dir_hidden_probe(", 1),
-    ("pair_own_probes", "for (i = 0; i < DIR_PAIR_PROBES; i++) {", 1),
-    ("pair_own_reads", "const u32 pair = t->pair[own];", 1),
-    ("pair_own_visits",
-     "dir_bytes_eq(t->arena + e->name_off, name,", 1),
-    ("pair_wild_probes", "for (i = 0; i < DIR_PAIR_PROBES; i++) {", 2),
-    ("pair_wild_reads", "const u32 pair = t->pair[wild];", 1),
-    ("pair_wild_visits",
-     "dir_bytes_eq(t->arena + e->name_off, name,", 2),
+    ("hidden_calls", "static u32 dir_index_hidden(", 1),
+    ("pair_runs", "for (k = 0; k < 2u; k++) {", 1),
+    ("pair_reads", "const u32 pair = ix->pair[pos];", 1),
+    ("name_hash_reads", "const bool same = (pair != 0u) &", 1),
+    ("pair_visits", "hit = same ? at : hit;", 1),
     ("guard_visits",
      "if (g != NULL && g->inode == dir && dir->i_op == &g->iop)", 1),
     ("walk_last_calls",
-     "bool tosya_dir_walk_last(const struct qstr *last,", 1),
-    ("mask_find_calls", "static u32 dir_mask_find(const struct dir_names *s,", 1),
+     "bool tosya_dir_walk_last(struct dentry *parent,", 1),
+    ("mask_find_calls", "static u32 dir_index_mask(const struct dir_index *ix,",
+     1),
+    ("index_build_calls", "static struct dir_index *dir_index_build(", 1),
+    ("index_publish_calls", "dir_vfs_hash(parent, set->arena + e->name_off", 1),
 )
 
 

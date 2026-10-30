@@ -8,8 +8,8 @@
 # __lookup_slow -> d_alloc_parallel -> i_op->lookup), as android14-6.1 has them.
 #
 # The same file is built twice more: plain, to show the counters are not a sanitizer
-# artifact, and with --coverage, because "how many candidates did dir_hidden() walk"
-# is a per-line question and gcov answers it for the lifted source itself.
+# artifact, and with --coverage, because "how many pair slots did dir_index_hidden()
+# read" is a per-line question and gcov answers it for the lifted source itself.
 #
 # Usage: scripts/run-dir-work-test.sh [--quick]
 #   --quick skips the scaling series.
@@ -106,12 +106,12 @@ done
 # ---- does the miss scan grow with the set? ---------------------------------
 echo
 echo "== a bigger set: candidates walked for one name (gcov, first walk) =="
-echo "npad,scenario,hash_calls,hash_iters,own_probes,own_visits,wild_probes,wild_visits"
+echo "npad,scenario,hidden_calls,pair_runs,pair_reads,name_hash_reads,pair_visits,walk_last_calls"
 for n in 0 1 7 63 255; do
   for sc in absent hidden-own-2 caller-miss; do
     d="$runs/scale-$sc-$n"
     run_cov "$sc" cold "$n" "$d" > /dev/null
     python3 -B scripts/dir_work_gcov.py "$d/block.gcov" | \
-      awk -F, -v n="$n" -v sc="$sc" '{print n "," sc "," $2 "," $3 "," $5 "," $7 "," $8 "," $10}'
+      awk -F, -v n="$n" -v sc="$sc" '{print n "," sc "," $4 "," $5 "," $6 "," $7 "," $8 "," $10}'
   done
 done

@@ -113,6 +113,25 @@ struct dir_names {
  * record's identity in a report; the pointer comparison in tosya_lookup() is
  * what finds it, because each inode has a copy of its own.
  */
+/*
+ * One parent's index of the published set.
+ *
+ * The VFS hashes a name with the directory it is looked up in as salt, and that number is already in
+ * nd->last.hash when the walk hook runs. It is per parent because the salt is, and it is built at
+ * publication, so a query compares the number the kernel computed instead of hashing the name again:
+ * nothing in the fast path depends on how long the name is.
+ */
+struct dir_index {
+	const struct dir_names *set;
+	u32 nent;
+	u32 bits;
+	u32 *pair; // [1 << bits] DIR_PAIR_MAKE(app, entry + 1)
+	u32 *mask_slot; // [1 << bits] entry index + 1
+	u32 *name_hash; // [nent] full_name_hash(parent, name)
+	u32 *mask_hash; // [nent] full_name_hash(parent, mask)
+	struct rcu_head rcu;
+};
+
 struct dir_guard {
 	struct inode_operations iop;
 	struct inode *inode;
@@ -120,6 +139,7 @@ struct dir_guard {
 	const struct inode_operations *orig;
 	u64 ino;
 	dev_t dev;
+	struct dir_index __rcu *idx; // this parent's index of the published set
 };
 
 // One record waiting for the end of its stream.
@@ -301,24 +321,6 @@ static u32 dir_mask_hash(const u8 *mask, u32 len)
 }
 
 /*
- * Constant-time byte equality: every byte is read from both sides and folded
- * into one accumulated difference, so a comparison that fails on its first byte
- * costs the same loads and the same branches as one that matches all the way.
- */
-static bool dir_bytes_eq(const u8 *a, const u8 *b, u32 len)
-{
-	u32 diff = 0;
-	u32 i;
-
-#ifdef __clang__
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-	for (i = 0; i < len; i++)
-		diff |= (u32)a[i] ^ (u32)b[i];
-	return diff == 0;
-}
-
-/*
  * The cold path's mask table: mask_hash -> entry index + 1. It is not the fast
  * probe run (that one is keyed by the original name), so it only has to find a
  * stored mask quickly. Open addressing, with the table sized above the name
@@ -345,48 +347,166 @@ static bool dir_mask_insert(struct dir_names *s, u32 idx)
 	return false;
 }
 
-static u32 dir_mask_find(const struct dir_names *s, const u8 *name, u32 len,
-			 u32 hash)
+static u32 dir_pair_hash(u32 app, u64 hash, u32 len);
+static struct dir_guard *dir_guard_of(struct inode *dir);
+
+/* The hash the VFS gives this name under this parent: the value nd->last.hash carries. */
+static u32 dir_vfs_hash(const struct dentry *parent, const u8 *name, u32 len)
 {
-	const u32 slot_mask = (1u << s->mask_bits) - 1u;
+	return full_name_hash(parent, (const char *)name, len);
+}
+
+static void dir_index_free(struct dir_index *ix)
+{
+	if (ix == NULL)
+		return;
+	kvfree(ix->pair);
+	kvfree(ix->mask_slot);
+	kvfree(ix->name_hash);
+	kvfree(ix->mask_hash);
+	kfree_rcu(ix, rcu);
+}
+
+/* The entry this caller hides, probed a fixed number of times like the set probe it replaces. */
+static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
+			    u32 len)
+{
+	const u32 slot_mask = (1u << ix->bits) - 1u;
+	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
+	const u32 who[2] = { own_app, TOSYA_APP_SPAN };
+	u32 hit = DIR_HIT_NONE;
+	u32 k, i;
+
+	for (k = 0; k < 2u; k++) {
+		u32 pos = dir_pair_hash(who[k], hash, len) & slot_mask;
+
+		for (i = 0; i < DIR_PAIR_PROBES; i++) {
+			const u32 pair = ix->pair[pos];
+			const u32 live = 0u - (u32)(pair != 0u);
+			const u32 at = (DIR_PAIR_ENT(pair) - 1u) & live;
+			const bool same = (pair != 0u) &
+					  (DIR_PAIR_APP(pair) == who[k]) &
+					  (ix->name_hash[at] == hash) &
+					  (ix->set->ent[at].len == len);
+
+			hit = same ? at : hit;
+			pos = (pos + 1u) & slot_mask;
+		}
+	}
+	return hit;
+}
+
+/* The entry whose stored mask the dentry carries, when the slow path is handed one. */
+static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len)
+{
+	const u32 slot_mask = (1u << ix->bits) - 1u;
 	u32 pos = dir_mix64(hash) & slot_mask;
 	u32 i;
 
 	for (i = 0; i <= slot_mask; i++) {
-		const u32 cur = s->mask_slot[pos];
-		const struct dir_ent *e;
+		const u32 cur = ix->mask_slot[pos];
 
 		if (cur == 0u)
 			return DIR_HIT_NONE;
-		e = &s->ent[cur - 1u];
-		if (e->mask_hash == hash && e->len == len &&
-		    memcmp(s->arena + e->mask_off, name, len) == 0)
+		if (ix->mask_hash[cur - 1u] == hash &&
+		    ix->set->ent[cur - 1u].len == len)
 			return cur - 1u;
 		pos = (pos + 1u) & slot_mask;
 	}
 	return DIR_HIT_NONE;
 }
 
-/*
- * The zeroed slots, entry and arena a query reads when no set is published (or
- * the published set has no names). They have the size a real table has, so an
- * empty table costs exactly the fixed run a full one does and every comparison
- * in it fails without an invalid address to guard.
- */
-#define DIR_EMPTY_PAIR_BITS 4u
-static u32 g_dir_zero_pair[1u << DIR_EMPTY_PAIR_BITS];
-static u32 g_dir_zero_mask[1u << DIR_EMPTY_PAIR_BITS];
-static u8 g_dir_zero_arena[TOSYA_NAME_MAX];
-static struct dir_ent g_dir_zero_ent;
-static struct dir_names g_dir_empty_names = {
-	.pair_bits = DIR_EMPTY_PAIR_BITS,
-	.mask_bits = DIR_EMPTY_PAIR_BITS,
-	.arena_bytes = TOSYA_NAME_MAX,
-	.ent = &g_dir_zero_ent,
-	.pair = g_dir_zero_pair,
-	.mask_slot = g_dir_zero_mask,
-	.arena = g_dir_zero_arena,
-};
+/* Build one parent's index of @set. Everything here runs at publication, never in a query. */
+static struct dir_index *dir_index_build(const struct dir_names *set,
+					 const struct dentry *parent)
+{
+	struct dir_index *ix;
+	const u32 nent = set->nent;
+	const u32 need = nent * 4u > DIR_PAIR_PROBES * 2u ?
+				 nent * 4u :
+				 DIR_PAIR_PROBES * 2u;
+	u32 bits = 4, slots, i;
+
+	while ((1u << bits) < need && bits < 20)
+		bits++;
+	slots = 1u << bits;
+	ix = kvzalloc(sizeof(*ix), GFP_KERNEL);
+	if (ix == NULL)
+		return NULL;
+	ix->set = set;
+	ix->nent = nent;
+	ix->bits = bits;
+	ix->pair = kvcalloc(slots, sizeof(u32), GFP_KERNEL);
+	ix->mask_slot = kvcalloc(slots, sizeof(u32), GFP_KERNEL);
+	ix->name_hash =
+		kvcalloc(nent != 0u ? nent : 1u, sizeof(u32), GFP_KERNEL);
+	ix->mask_hash =
+		kvcalloc(nent != 0u ? nent : 1u, sizeof(u32), GFP_KERNEL);
+	if (ix->pair == NULL || ix->mask_slot == NULL ||
+	    ix->name_hash == NULL || ix->mask_hash == NULL) {
+		dir_index_free(ix);
+		return NULL;
+	}
+	for (i = 0; i < nent; i++) {
+		const struct dir_ent *e = &set->ent[i];
+		u32 pos, probe;
+
+		ix->name_hash[i] =
+			dir_vfs_hash(parent, set->arena + e->name_off, e->len);
+		ix->mask_hash[i] =
+			dir_vfs_hash(parent, set->arena + e->mask_off, e->len);
+		pos = dir_mix64(ix->mask_hash[i]) & (slots - 1u);
+		for (probe = 0; probe < slots; probe++) {
+			if (ix->mask_slot[pos] == 0u) {
+				ix->mask_slot[pos] = i + 1u;
+				break;
+			}
+			pos = (pos + 1u) & (slots - 1u);
+		}
+	}
+	for (i = 0; i < (1u << set->pair_bits); i++) {
+		const u32 pair = set->pair[i];
+		u32 app, ent, pos, probe;
+
+		if (pair == 0u)
+			continue;
+		app = DIR_PAIR_APP(pair);
+		ent = DIR_PAIR_ENT(pair) - 1u;
+		if (ent >= nent)
+			continue;
+		pos = dir_pair_hash(app, ix->name_hash[ent],
+				    set->ent[ent].len) &
+		      (slots - 1u);
+		for (probe = 0; probe < slots; probe++) {
+			if (ix->pair[pos] == 0u) {
+				ix->pair[pos] = DIR_PAIR_MAKE(app, ent + 1u);
+				break;
+			}
+			pos = (pos + 1u) & (slots - 1u);
+		}
+	}
+	return ix;
+}
+
+/* Publish a new index for every registered parent; called with g_dir_sem held for writing. */
+static void dir_guards_index(struct dir_names *set)
+{
+	u32 i;
+
+	for (i = 0; i < g_dir_guards; i++) {
+		struct dir_guard *g = g_dir_guard[i];
+		struct dir_index *ix, *old;
+
+		if (g == NULL)
+			continue;
+		ix = set != NULL ? dir_index_build(set, g->dentry) : NULL;
+		old = rcu_dereference_protected(g->idx,
+						lockdep_is_held(&g_dir_sem));
+		rcu_assign_pointer(g->idx, ix);
+		if (old != NULL)
+			dir_index_free(old);
+	}
+}
 
 // One slot index for a (caller, name) pair: 32 bits are enough for the table.
 static u32 dir_pair_hash(u32 app, u64 hash, u32 len)
@@ -408,55 +528,6 @@ static u32 dir_pair_hash(u32 app, u64 hash, u32 len)
  * select, never a branch. The arena always has a TOSYA_NAME_MAX tail, so a
  * comparison may read the caller's length even when the entry is shorter.
  */
-static __attribute__((__noinline__)) u32 dir_hidden_probe(
-	const struct dir_names *s, u32 app, const u8 *name, u32 len, u64 hash)
-{
-	const struct dir_names *t = s != NULL ? s : &g_dir_empty_names;
-	const u32 slot_mask = (1u << t->pair_bits) - 1u;
-	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
-	u32 own = dir_pair_hash(own_app, hash, len) & slot_mask;
-	u32 wild = dir_pair_hash(TOSYA_APP_SPAN, hash, len) & slot_mask;
-	u32 hit = DIR_HIT_NONE;
-	u32 i;
-
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_probes++;
-#endif
-	for (i = 0; i < DIR_PAIR_PROBES; i++) {
-		const u32 pair = t->pair[own];
-		const u32 live = 0u - (u32)(pair != 0u);
-		const u32 at = (DIR_PAIR_ENT(pair) - 1u) & live;
-		const struct dir_ent *e = &t->ent[at];
-		const bool same =
-			(pair != 0u) & (DIR_PAIR_APP(pair) == own_app) &
-			(e->hash == hash) & (e->len == len) &
-			dir_bytes_eq(t->arena + e->name_off, name, len);
-
-#ifdef TOSYA_DIR_TEST
-		g_dir_test_probe_slots++;
-#endif
-		hit = same ? at : hit;
-		own = (own + 1u) & slot_mask;
-	}
-	for (i = 0; i < DIR_PAIR_PROBES; i++) {
-		const u32 pair = t->pair[wild];
-		const u32 live = 0u - (u32)(pair != 0u);
-		const u32 at = (DIR_PAIR_ENT(pair) - 1u) & live;
-		const struct dir_ent *e = &t->ent[at];
-		const bool same =
-			(pair != 0u) & (DIR_PAIR_APP(pair) == TOSYA_APP_SPAN) &
-			(e->hash == hash) & (e->len == len) &
-			dir_bytes_eq(t->arena + e->name_off, name, len);
-
-#ifdef TOSYA_DIR_TEST
-		g_dir_test_probe_slots++;
-#endif
-		hit = same ? at : hit;
-		wild = (wild + 1u) & slot_mask;
-	}
-	return hit;
-}
-
 /*
  * One fixed probe of the published set: the only table read the fast walk does.
  * Both paths run it the same number of times, with the same number of slot
@@ -468,29 +539,28 @@ static __attribute__((__noinline__)) u32 dir_hidden_probe(
  * freed, because nd->last may still point at their bytes when lookup_slow()
  * reads it after this function (and the hook) has returned.
  */
-bool tosya_dir_walk_last(const struct qstr *last, const u8 **mask_bytes,
-			 u32 *mask_hash)
+bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
+			 const u8 **mask_bytes, u32 *mask_hash)
 {
-	const struct dir_names *s;
-	const struct dir_ent *e;
-	u32 app, idx, at, keep, hit;
-	u64 name_hash;
+	struct dir_guard *g;
+	const struct dir_index *ix;
+	u32 app, idx, hit;
 
-	rcu_read_lock();
-	s = rcu_dereference(g_dir_names);
-	if (s == NULL)
-		s = &g_dir_empty_names;
+	g = dir_guard_of(d_backing_inode(parent));
+	if (g == NULL)
+		return false;
 	app = dir_caller_app();
-	name_hash = dir_hash(last->name, last->len);
-	idx = dir_hidden_probe(s, app, last->name, last->len, name_hash);
-	/* An untagged caller may see every name, wildcard records included. */
-	keep = 0u - (u32)(app != POLICY_ID_NONE);
-	idx = (idx & keep) | (DIR_HIT_NONE & ~keep);
-	at = idx & (0u - (u32)(idx != DIR_HIT_NONE));
-	e = &s->ent[at];
-	hit = (idx != DIR_HIT_NONE);
-	*mask_bytes = s->arena + e->mask_off;
-	*mask_hash = e->mask_hash;
+	if (app == POLICY_ID_NONE)
+		return false;
+	rcu_read_lock();
+	ix = rcu_dereference(g->idx);
+	idx = ix != NULL ? dir_index_hidden(ix, app, last->hash, last->len) :
+			   DIR_HIT_NONE;
+	hit = (u32)(idx != DIR_HIT_NONE);
+	if (hit) {
+		*mask_bytes = ix->set->arena + ix->set->ent[idx].mask_off;
+		*mask_hash = ix->mask_hash[idx];
+	}
 	rcu_read_unlock();
 #ifdef TOSYA_DIR_TEST
 	g_dir_test_walk_hits += hit;
@@ -566,12 +636,9 @@ static noinline
 static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags)
 {
-	const u8 *name = dentry->d_name.name;
 	const u32 len = dentry->d_name.len;
-	const struct dir_names *s;
 	struct dir_guard *g;
 	struct dentry *res;
-	u32 midx;
 	bool mask = false;
 
 	down_read(&g_dir_sem);
@@ -591,18 +658,13 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 		return ERR_PTR(-EAGAIN);
 	}
 	if (len != 0 && len <= TOSYA_NAME_MAX) {
+		const struct dir_index *ix;
+
 		rcu_read_lock();
-		s = rcu_dereference(g_dir_names);
-		if (s != NULL) {
-			/*
-			 * The dentry carries the hash the fast walk put there and
-			 * the stored mask bytes. Finding that pair in the mask
-			 * table is the whole test: the walk only substitutes a
-			 * stored mask, so this cannot match an ordinary name.
-			 */
-			midx = dir_mask_find(s, name, len, dentry->d_name.hash);
-			mask = midx != DIR_HIT_NONE;
-		}
+		ix = rcu_dereference(g->idx);
+		if (ix != NULL)
+			mask = dir_index_mask(ix, dentry->d_name.hash, len) !=
+			       DIR_HIT_NONE;
 		rcu_read_unlock();
 	}
 	if (mask) {
@@ -918,6 +980,7 @@ static int dir_names_apply(void)
 	old = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, s);
+	dir_guards_index(s);
 	if (old != NULL) {
 		old->retired = g_dir_retired;
 		g_dir_retired = old;
@@ -976,6 +1039,8 @@ static void dir_guard_remove_all(void)
 			continue;
 		iput(g->inode);
 		dput(g->dentry);
+		dir_index_free(rcu_dereference_protected(
+			g->idx, lockdep_is_held(&g_dir_sem)));
 		kfree(g);
 		g_dir_guard[i] = NULL;
 	}
@@ -1110,6 +1175,13 @@ void tosya_dir_refresh(void)
 	mutex_lock(&g_dir_refresh_lock);
 	dir_scan_users("/data/user");
 	dir_scan_users("/data/user_de");
+	/*
+	 * The cgroup trees a running package is listed under. The entries there are uid_<n>, and the name
+	 * is what leaks -- an app zygote reaches them with search only. Registering the directory makes the
+	 * same name set answer them, and the index is the parent's, so the kernel's own hash is compared.
+	 */
+	dir_register_path("/sys/fs/cgroup/apps");
+	dir_register_path("/sys/fs/cgroup/system");
 	mutex_unlock(&g_dir_refresh_lock);
 	tosya_status_set_hidden(dir_name_count(), dir_guard_count());
 	pr_info("tosya: %u directory(ies) protected, %u hidden name(s)\n",

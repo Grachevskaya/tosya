@@ -97,8 +97,6 @@ struct work {
 	unsigned long walk_hits;
 	unsigned long hash_calls;
 	unsigned long hash_iters;
-	unsigned long probe_calls;
-	unsigned long probe_slots;
 	unsigned long fast_probe; /* dcache lookups made by the fast path */
 	unsigned long fast_cached; /* a dentry answered it */
 	/* the cold path (the replaced ->lookup) */
@@ -209,6 +207,7 @@ static void module_put(struct module *m)
 #define rcu_dereference_protected(p, c) ((void)(c), (p))
 #define lockdep_is_held(l) 1
 #define kvfree_rcu(p, member) kvfree(p)
+#define kfree_rcu(p, member) kfree(p)
 #define synchronize_rcu() \
 	do {              \
 	} while (0)
@@ -248,6 +247,31 @@ static void iput(struct inode *i)
 {
 	i->refs--;
 }
+
+/*
+ * full_name_hash(): the VFS hashes a name with the directory it is looked up
+ * in as the salt (fs/namei.c: hash_name(parent, name, len)), and the block
+ * builds each parent's index with that call. The host has no VFS, so the salt
+ * is the parent dentry itself -- the same pointer the block passes -- and the
+ * hash is FNV-1a over the salt's bytes and then the name's.
+ */
+static u32 full_name_hash(const void *salt, const char *name, unsigned int len)
+{
+	const unsigned char *s = (const unsigned char *)&salt;
+	u32 h = 0x811c9dc5u;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(salt); i++)
+		h = (h ^ (u32)s[i]) * 0x01000193u;
+	for (i = 0; i < len; i++)
+		h = (h ^ (u32)(unsigned char)name[i]) * 0x01000193u;
+	return h;
+}
+
+/* The block reaches the inode through the dentry it was handed. */
+#define d_backing_inode(d) ((d)->d_inode)
+/* One allocation for an index array, the way the block calls kvcalloc(). */
+#define kvcalloc(n, size, flags) kzalloc((size_t)(n) * (size_t)(size), (flags))
 
 #include "dir_work_block.inc"
 
@@ -386,8 +410,6 @@ static void cache_add(const u8 *name, u32 len, u32 hash, int negative)
 
 /* ---- one walk of one name ---------------------------------------------- */
 
-#define TEST_HASH 0x12345678u
-
 static int walk(const char *name)
 {
 	const u32 len = (u32)strlen(name);
@@ -401,20 +423,18 @@ static int walk(const char *name)
 	memcpy(dname, name, len + 1);
 	last.name = dname;
 	last.len = len;
-	last.hash = TEST_HASH;
+	/* The hash nd->last carries: computed by the VFS with the parent as salt. */
+	last.hash = full_name_hash(&g_pdent[PARENT], name, len);
 
 	/* lookup_fast(): one preparation, then the dcache probe */
 	g_w.walk_calls++;
 	g_w.hash_calls = g_dir_test_hash_calls;
 	g_w.hash_iters = g_dir_test_hash_iters;
-	g_w.probe_calls = g_dir_test_probes;
-	g_w.probe_slots = g_dir_test_probe_slots;
-	hit = tosya_dir_walk_last(&last, &mask_bytes, &mask_hash);
+	hit = tosya_dir_walk_last(&g_pdent[PARENT], &last, &mask_bytes,
+				  &mask_hash);
 	g_w.walk_hits += hit;
 	g_w.hash_calls = g_dir_test_hash_calls - g_w.hash_calls;
 	g_w.hash_iters = g_dir_test_hash_iters - g_w.hash_iters;
-	g_w.probe_calls = g_dir_test_probes - g_w.probe_calls;
-	g_w.probe_slots = g_dir_test_probe_slots - g_w.probe_slots;
 	last.name = hit ? mask_bytes : last.name;
 	last.hash = hit ? mask_hash : last.hash;
 	g_w.fast_probe++;
@@ -489,11 +509,11 @@ static void stage_set(u32 npad)
 }
 
 static const char *const g_cols[] = {
-	"walk_calls",  "walk_hits",   "hash_calls",   "hash_iters",
-	"probe_calls", "probe_slots", "fast_probe",   "fast_cached",
-	"slow",	       "orig_lookup", "negative_add", "alloc",
-	"free",	       "lock_read",   "unlock_read",  "lock_write",
-	"mutex_lock",  "rcu_lock",    "rcu_unlock",   "arena_bytes",
+	"walk_calls",	"walk_hits",   "hash_calls", "hash_iters",
+	"fast_probe",	"fast_cached", "slow",	     "orig_lookup",
+	"negative_add", "alloc",       "free",	     "lock_read",
+	"unlock_read",	"lock_write",  "mutex_lock", "rcu_lock",
+	"rcu_unlock",	"arena_bytes",
 };
 
 static void print_header(void)
@@ -511,7 +531,6 @@ static void print_line(const char *id, const char *phase, int rc)
 	const unsigned long v[] = {
 		g_w.walk_calls,	  g_w.walk_hits,
 		g_w.hash_calls,	  g_w.hash_iters,
-		g_w.probe_calls,  g_w.probe_slots,
 		g_w.fast_probe,	  g_w.fast_cached,
 		g_w.slow,	  g_w.orig_lookup,
 		g_w.negative_add, g_w.alloc,
@@ -581,19 +600,14 @@ int main(int argc, char **argv)
 	/* the first walk of the name: nothing for it in the cache */
 	g_dir_test_hash_calls = 0;
 	g_dir_test_hash_iters = 0;
-	g_dir_test_probes = 0;
-	g_dir_test_probe_slots = 0;
 	w_reset();
 	rc = walk(sc->child);
 	print_line(sc->id, "cold", rc);
 	CHECK(rc == want, "the first walk answers what the case expects");
 	CHECK(g_cache_n >= 1, "the walk left a dentry behind");
 	CHECK(g_w.walk_calls == 1u, "one preparation");
-	CHECK(g_w.hash_calls == 1u &&
-		      g_w.hash_iters == (unsigned long)strlen(sc->child),
-	      "one hash traversal of the name on both paths");
-	CHECK(g_w.probe_calls == 1u && g_w.probe_slots == 2u * DIR_PAIR_PROBES,
-	      "one fixed probe run on both paths");
+	CHECK(g_w.hash_calls == 0u && g_w.hash_iters == 0u,
+	      "the preparation hashes no name on either path");
 	if (sc->hidden) {
 		CHECK(g_w.walk_hits == 1u,
 		      "the preparation substituted a hidden name");
@@ -615,8 +629,6 @@ int main(int argc, char **argv)
 		/* the second walk: the dentry the first one left answers it */
 		g_dir_test_hash_calls = 0;
 		g_dir_test_hash_iters = 0;
-		g_dir_test_probes = 0;
-		g_dir_test_probe_slots = 0;
 		w_reset();
 		rc = walk(sc->child);
 		print_line(sc->id, "warm", rc);

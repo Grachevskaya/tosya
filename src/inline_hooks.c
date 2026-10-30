@@ -593,12 +593,14 @@ static u32 g_nd_last_off;
 noinline struct dentry *tosya_lookup_fast_hook(void *nd)
 {
 	struct qstr *last = (struct qstr *)((u8 *)nd + g_nd_last_off);
+	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
 	struct qstr asked = *last;
 	const u8 *mask_bytes;
 	u32 mask_hash;
 	bool hit;
 
-	hit = tosya_dir_walk_last(&asked, &mask_bytes, &mask_hash);
+	/* struct nameidata starts with struct path, and its second member is the parent dentry. */
+	hit = tosya_dir_walk_last(parent, &asked, &mask_bytes, &mask_hash);
 	last->name = hit ? mask_bytes : last->name;
 	last->hash = hit ? mask_hash : last->hash;
 	return tosya_lookup_fast_orig(nd);

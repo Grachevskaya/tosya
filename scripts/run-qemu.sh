@@ -55,5 +55,5 @@ timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 \
   -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1 \
   -drive file="$img",if=none,id=hd_user,format=raw,file.locking=off \
   -device nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,nguid=12345678123412341234123412341234,eui64=0x0011223344556677 \
-  -append 'console=ttyAMA0,115200 rdinit=/init loglevel=7' \
+  -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 ${TOSYA_CMDLINE:-}" \
   -nographic -no-reboot

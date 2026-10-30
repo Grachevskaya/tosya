@@ -158,6 +158,7 @@ static void module_put(struct module *m)
 #define rcu_dereference_protected(p, c) ((void)(c), (p))
 #define lockdep_is_held(l) 1
 #define kvfree_rcu(p, member) kvfree(p)
+#define kfree_rcu(p, member) kfree(p)
 #define synchronize_rcu() \
 	do {              \
 	} while (0)
@@ -214,6 +215,33 @@ static void iput(struct inode *i)
 {
 	i->refs--;
 }
+
+/*
+ * The VFS hashes a name with the directory it is looked up in as the salt --
+ * fs/namei.c calls full_name_hash(parent, ...) -- and the block builds each
+ * parent's index with exactly that call. The host has no VFS, so the salt here
+ * is the parent dentry itself, the same pointer the block hands over, and the
+ * hash is FNV-1a over the salt's bytes and then the name's: two parents do
+ * not give the same name the same hash, which is what the per-parent indexes
+ * are built on.
+ */
+static u32 full_name_hash(const void *salt, const char *name, unsigned int len)
+{
+	const unsigned char *s = (const unsigned char *)&salt;
+	u32 h = 0x811c9dc5u;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(salt); i++)
+		h = (h ^ (u32)s[i]) * 0x01000193u;
+	for (i = 0; i < len; i++)
+		h = (h ^ (u32)(unsigned char)name[i]) * 0x01000193u;
+	return h;
+}
+
+/* The block reaches the inode through the dentry it was handed. */
+#define d_backing_inode(d) ((d)->d_inode)
+/* One allocation for an index array, the way the block calls kvcalloc(). */
+#define kvcalloc(n, size, flags) kzalloc((size_t)(n) * (size_t)(size), (flags))
 
 #include "dir_block.inc"
 
@@ -346,7 +374,14 @@ static void add_name(u32 caller, const char *name)
 
 /* ---- one walk, without and with the cold path -------------------------- */
 
-#define TEST_HASH 0x12345678u
+/*
+ * The hash the VFS would have put in nd->last for this name under this parent.
+ * That number is what the walk is handed now: it no longer hashes the name.
+ */
+static u32 parent_hash(int parent, const u8 *name, u32 len)
+{
+	return full_name_hash(&g_pdent[parent], (const char *)name, len);
+}
 
 struct walk {
 	int hit; /* the preparation selected the mask */
@@ -379,8 +414,9 @@ static void walk_one(int parent, const char *name, struct walk *w, int slow)
 	memcpy(copy, name, len + 1);
 	last.name = copy;
 	last.len = len;
-	last.hash = TEST_HASH;
-	w->hit = tosya_dir_walk_last(&last, &mask_bytes, &mask_hash);
+	last.hash = parent_hash(parent, copy, len);
+	w->hit = tosya_dir_walk_last(&g_pdent[parent], &last, &mask_bytes,
+				     &mask_hash);
 	last.name = w->hit ? mask_bytes : last.name;
 	last.hash = w->hit ? mask_hash : last.hash;
 	w->original = last.name == copy;
@@ -411,6 +447,44 @@ static void walk_one(int parent, const char *name, struct walk *w, int slow)
 static void walk_prepare(const char *name, struct walk *w)
 {
 	walk_one(0, name, w, 0);
+}
+
+/* One registered parent's published index: the field the walk reads. */
+static const struct dir_index *guard_index(int parent)
+{
+	struct dir_guard *g;
+
+	if (parent < 0 || (u32)parent >= dir_guard_count())
+		return NULL;
+	g = g_dir_guard[parent];
+	return g != NULL ? g->idx : NULL;
+}
+
+/* What that index answers for one caller and one name. */
+struct hit {
+	const struct dir_index *ix; /* the parent's index, or NULL */
+	const struct dir_ent *ent; /* the entry, NULL for a miss */
+	u32 idx; /* the entry number, DIR_HIT_NONE for a miss */
+	u32 hash; /* the query hash: full_name_hash(parent, name) */
+};
+
+/*
+ * Ask the parent's index what the walk asks it. nd->last.hash is what the VFS
+ * computed with the parent as salt, so the hash is computed here the same way
+ * and the block itself never hashes the name.
+ */
+static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
+{
+	struct hit h = { NULL, NULL, DIR_HIT_NONE, 0u };
+
+	h.ix = guard_index(parent);
+	if (h.ix == NULL)
+		return h;
+	h.hash = parent_hash(parent, (const u8 *)name, len);
+	h.idx = dir_index_hidden(h.ix, app, h.hash, len);
+	if (h.idx != DIR_HIT_NONE)
+		h.ent = &h.ix->set->ent[h.idx];
+	return h;
 }
 
 /* ---- the assertions ---------------------------------------------------- */
@@ -491,17 +565,17 @@ static void check_matrix(void)
 			walk_one(p, e->name, &w, 1);
 			CHECK(w.len == len, "the qstr length is never changed");
 			if (e->hidden) {
-				const u32 nidx = dir_hidden_probe(
-					g_dir_names, g_dir_test_app,
-					(const u8 *)e->name, len,
-					dir_hash((const u8 *)e->name, len));
-				const struct dir_ent *ne;
+				struct hit h = guard_hit(p, g_dir_test_app,
+							 e->name, len);
 
-				CHECK(nidx != DIR_HIT_NONE,
-				      "the hidden name is in the table");
-				ne = &g_dir_names->ent[nidx];
-				CHECK(w.hash == ne->mask_hash,
-				      "the qstr hash is the entry's precomputed mask_hash");
+				CHECK(h.ix != NULL,
+				      "the parent has a published index");
+				CHECK(h.ent != NULL,
+				      "the parent's index reports the hidden name");
+				if (h.ent == NULL)
+					continue;
+				CHECK(w.hash == h.ix->mask_hash[h.idx],
+				      "the qstr hash is this parent's stored hash(M)");
 				CHECK(w.hit == 1,
 				      "a hidden name is substituted by the walk");
 				CHECK(w.original == 0,
@@ -511,7 +585,7 @@ static void check_matrix(void)
 				CHECK(w.orig_calls == 0,
 				      "the filesystem is never asked about a hidden name");
 				CHECK(memcmp(w.name,
-					     g_dir_names->arena + ne->mask_off,
+					     h.ix->set->arena + h.ent->mask_off,
 					     len) == 0,
 				      "nd->last.name is the entry's stored mask_bytes");
 				CHECK(memcmp(w.name, e->name, len) != 0,
@@ -522,11 +596,14 @@ static void check_matrix(void)
 						     len) == 0,
 				      "the negative dentry is keyed by hash(M) and named M");
 			} else {
+				const u32 hash = parent_hash(
+					p, (const u8 *)e->name, len);
+
 				CHECK(w.hit == 0,
 				      "a name that is not hidden is not substituted");
 				CHECK(w.original == 1,
 				      "the ordinary path returns the caller's pointer");
-				CHECK(w.hash == TEST_HASH,
+				CHECK(w.hash == hash,
 				      "the ordinary path leaves the qstr hash alone");
 				CHECK(memcmp(w.name, e->name, len) == 0,
 				      "the ordinary path leaves nd->last.name unchanged");
@@ -534,7 +611,7 @@ static void check_matrix(void)
 				      "the cold path does not create a negative entry");
 				CHECK(w.orig_calls == 1,
 				      "the filesystem is asked about an ordinary name");
-				CHECK(g_orig_hash == TEST_HASH &&
+				CHECK(g_orig_hash == hash &&
 					      g_orig_len == len &&
 					      memcmp(g_orig_name, e->name,
 						     len) == 0,
@@ -545,63 +622,47 @@ static void check_matrix(void)
 }
 
 /*
- * The acceptance measurement: the two paths must do the same preparation.
- * "com.hidden.one" and "com.visible.xx" both have 14 bytes, one hits and one
- * misses; the hash traversal and the probe counts have to agree exactly.
+ * The acceptance measurement: the two paths must do the same preparation. The
+ * preparation hashes nothing at all now -- the VFS already put hash(N) in
+ * nd->last, and the comparison is the number the index stored -- so a hidden
+ * name and a visible name both cost zero hash traversals, which is the point
+ * of the index.
  */
 static void check_unconditional(void)
 {
 	struct walk w;
-	u32 hc_hidden, hi_hidden, probes_hidden, slots_hidden;
-	u32 hc_visible, hi_visible, probes_visible, slots_visible;
+	u32 hc_hidden, hi_hidden, hc_visible, hi_visible;
 
 	g_dir_test_app = 123;
 
 	g_dir_test_hash_calls = 0;
 	g_dir_test_hash_iters = 0;
-	g_dir_test_probes = 0;
-	g_dir_test_probe_slots = 0;
 	walk_prepare("com.hidden.one", &w);
 	CHECK(w.hit == 1, "the unconditional measurement hits");
 	hc_hidden = g_dir_test_hash_calls;
 	hi_hidden = g_dir_test_hash_iters;
-	probes_hidden = g_dir_test_probes;
-	slots_hidden = g_dir_test_probe_slots;
 
 	g_dir_test_hash_calls = 0;
 	g_dir_test_hash_iters = 0;
-	g_dir_test_probes = 0;
-	g_dir_test_probe_slots = 0;
 	walk_prepare("com.visible.xx", &w);
 	CHECK(w.hit == 0, "the unconditional measurement misses");
 	hc_visible = g_dir_test_hash_calls;
 	hi_visible = g_dir_test_hash_iters;
-	probes_visible = g_dir_test_probes;
-	slots_visible = g_dir_test_probe_slots;
 
-	CHECK(hc_hidden == 1u && hc_visible == 1u,
-	      "both paths make one hash traversal");
-	CHECK(hi_hidden == 14u && hi_visible == 14u,
-	      "both traversals visit the name's bytes");
-	CHECK(probes_hidden == 1u && probes_visible == 1u,
-	      "both paths make exactly one probe call");
-	CHECK(slots_hidden == 2u * DIR_PAIR_PROBES &&
-		      slots_visible == 2u * DIR_PAIR_PROBES,
-	      "both paths read both fixed probe runs");
-	CHECK(hc_hidden == hc_visible && hi_hidden == hi_visible &&
-		      probes_hidden == probes_visible &&
-		      slots_hidden == slots_visible,
+	CHECK(hc_hidden == 0u && hc_visible == 0u,
+	      "the walk hashes no name on either path");
+	CHECK(hi_hidden == 0u && hi_visible == 0u,
+	      "neither walk visits the name's bytes");
+	CHECK(hc_hidden == hc_visible && hi_hidden == hi_visible,
 	      "the hidden and ordinary preparations are identical");
-	printf("unconditional,hash_calls,hash_iters,probes,slots\n");
-	printf("unconditional,hidden,%u,%u,%u,%u\n", hc_hidden, hi_hidden,
-	       probes_hidden, slots_hidden);
-	printf("unconditional,visible,%u,%u,%u,%u\n", hc_visible, hi_visible,
-	       probes_visible, slots_visible);
+	printf("unconditional,hash_calls,hash_iters\n");
+	printf("unconditional,hidden,%u,%u\n", hc_hidden, hi_hidden);
+	printf("unconditional,visible,%u,%u\n", hc_visible, hi_visible);
 }
 
 /*
  * The stored mask has the name's length at every length, is not the name, and
- * the hash is the entry's precomputed hash(M).
+ * the hash is the one the parent's index stored for it.
  */
 static void check_mask_lengths(void)
 {
@@ -611,9 +672,8 @@ static void check_mask_lengths(void)
 	for (len = 1; len <= 64; len++) {
 		char name[TOSYA_NAME_MAX + 1];
 		struct walk w;
+		struct hit h;
 		u32 i;
-		u32 nidx;
-		const struct dir_ent *e;
 
 		for (i = 0; i < len; i++)
 			name[i] = alphabet[i % (sizeof(alphabet) - 1u)];
@@ -626,89 +686,101 @@ static void check_mask_lengths(void)
 		CHECK(w.hit == 1 && w.d_add_calls == 1 && w.orig_calls == 0,
 		      "every length is hidden through the walk");
 		CHECK(w.len == len, "the mask has the name's length");
-		nidx = dir_hidden_probe(g_dir_names, 123, (const u8 *)name, len,
-					dir_hash((const u8 *)name, len));
-		CHECK(nidx != DIR_HIT_NONE && g_dir_names->ent[nidx].len == len,
+		h = guard_hit(0, 123, name, len);
+		CHECK(h.ent != NULL && h.ent->len == len,
 		      "the entry stores a mask of the name's length");
-		e = &g_dir_names->ent[nidx];
-		CHECK(memcmp(w.name, g_dir_names->arena + e->mask_off, len) ==
+		if (h.ent == NULL)
+			continue;
+		CHECK(memcmp(w.name, h.ix->set->arena + h.ent->mask_off, len) ==
 			      0,
 		      "the walk uses the entry's stored mask_bytes");
 		CHECK(memcmp(w.name, name, len) != 0,
 		      "the mask is not the name");
-		CHECK(w.hash == e->mask_hash,
-		      "the hash is the entry's precomputed hash(M)");
+		CHECK(w.hash == h.ix->mask_hash[h.idx],
+		      "the hash is this parent's stored hash(M)");
 	}
 }
 
 /*
- * The hash is the entry's precomputed mask_hash, not a value recomputed from
- * the stored mask bytes: replacing the entry's mask_hash after publication
- * changes what the walk puts in nd->last.hash.
+ * The hash the walk puts in nd->last.hash is the one this parent's index stored
+ * for the name's mask, and that value is full_name_hash(parent, M): the second
+ * parent holds the same mask bytes under a different salt, so its index carries
+ * a different number, and neither walk may use the other's.
  */
-static void check_hash_comes_from_the_entry(void)
+static void check_hash_from_parent_index(void)
 {
 	const char *name = "com.hidden.one";
-	struct walk w;
-	u32 idx, saved;
+	struct walk w0, w1;
+	struct hit h0, h1;
 
 	g_dir_test_app = 123;
 	dir_stage_reset();
 	add_name(10123u, name);
 	CHECK(dir_names_apply() == 0, "the hash-source set is applied");
-	idx = dir_hidden_probe(g_dir_names, 123, (const u8 *)name, 14,
-			       dir_hash((const u8 *)name, 14));
-	CHECK(idx != DIR_HIT_NONE, "the hash-source name is in the table");
-	saved = g_dir_names->ent[idx].mask_hash;
-	g_dir_names->ent[idx].mask_hash = 0xdeadbeefu;
-	walk_prepare(name, &w);
-	CHECK(w.hit == 1, "the hash-source name is still hidden");
-	CHECK(w.hash == 0xdeadbeefu,
-	      "nd->last.hash is the entry's mask_hash, not a recomputed value");
-	CHECK(w.hash != dir_mask_hash((const u8 *)w.name, w.len),
-	      "the table value is what the walk uses");
-	printf("table_hash,entry=0xdeadbeef,walk=0x%x,recomputed=0x%x\n",
-	       w.hash, dir_mask_hash((const u8 *)w.name, w.len));
-	g_dir_names->ent[idx].mask_hash = saved;
+	h0 = guard_hit(0, 123, name, 14);
+	h1 = guard_hit(1, 123, name, 14);
+	CHECK(h0.ent != NULL && h1.ent != NULL,
+	      "both parents index the hash-source name");
+	if (h0.ent == NULL || h1.ent == NULL)
+		return;
+	walk_prepare(name, &w0);
+	walk_one(1, name, &w1, 0);
+	CHECK(w0.hit == 1 && w1.hit == 1,
+	      "the name is hidden through either parent");
+	CHECK(w0.hash == h0.ix->mask_hash[h0.idx],
+	      "nd->last.hash is the first parent's stored hash(M)");
+	CHECK(w1.hash == h1.ix->mask_hash[h1.idx],
+	      "nd->last.hash is the second parent's stored hash(M)");
+	CHECK(h0.ix->mask_hash[h0.idx] != h1.ix->mask_hash[h1.idx],
+	      "the two salts give the same mask different hashes");
+	CHECK(w0.hash == parent_hash(0, w0.name, w0.len),
+	      "the stored value is full_name_hash(parent, M)");
+	CHECK(w0.hash != dir_mask_hash(w0.name, w0.len),
+	      "the walk uses the index, not a hash of the mask bytes");
+	printf("table_hash,parent0=0x%x,parent1=0x%x,recomputed=0x%x\n",
+	       w0.hash, w1.hash, dir_mask_hash(w0.name, w0.len));
 }
 
-/* A hit, a miss and an empty set all read the same fixed run. */
-static void check_probe_cost(void)
+/*
+ * The index a parent publishes answers a hit and a miss with the same work: no
+ * name is hashed, and dir_index_hidden() always reads both DIR_PAIR_PROBES runs
+ * (build/dir_work_runs/<scenario>-cold/block.gcov counts those reads per line).
+ * An empty set still publishes an index, and a stored mask is found by hash(M)
+ * under its own parent and nowhere else.
+ */
+static void check_index_cost(void)
 {
-	u8 name[32];
-	u32 idx;
+	const char *hit_name = "com.hidden.one";
+	const char *miss_name = "com.visible.xx";
+	const struct dir_index *ix0, *ix1;
+	struct hit h;
 
 	dir_stage_reset();
 	CHECK(dir_names_apply() == 0, "the empty set is applied");
-	g_dir_test_probes = 0;
-	g_dir_test_probe_slots = 0;
-	idx = dir_hidden_probe(g_dir_names, 123, (const u8 *)"com.hidden.one",
-			       14, dir_hash((const u8 *)"com.hidden.one", 14));
-	CHECK(idx == DIR_HIT_NONE, "the empty set answers miss");
-	CHECK(g_dir_test_probes == 1u &&
-		      g_dir_test_probe_slots == 2u * DIR_PAIR_PROBES,
-	      "the empty set reads the fixed run");
+	ix0 = guard_index(0);
+	CHECK(ix0 != NULL, "an empty set still publishes an index");
+	h = guard_hit(0, 123, hit_name, 14);
+	CHECK(h.idx == DIR_HIT_NONE, "the empty index answers miss");
 
 	dir_stage_reset();
-	add_name(10123u, "com.hidden.one");
-	CHECK(dir_names_apply() == 0, "the probe-cost set is applied");
-	g_dir_test_app = 123;
-	memcpy(name, "com.hidden.one", 15);
-	g_dir_test_probes = 0;
-	g_dir_test_probe_slots = 0;
-	idx = dir_hidden_probe(g_dir_names, 123, name, 14, dir_hash(name, 14));
-	CHECK(idx == 0, "the hidden name is found");
-	CHECK(g_dir_test_probes == 1u &&
-		      g_dir_test_probe_slots == 2u * DIR_PAIR_PROBES,
-	      "a hit reads the fixed run");
-	memcpy(name, "com.visible.xx", 15);
-	g_dir_test_probes = 0;
-	g_dir_test_probe_slots = 0;
-	idx = dir_hidden_probe(g_dir_names, 123, name, 14, dir_hash(name, 14));
-	CHECK(idx == DIR_HIT_NONE, "the ordinary name is not found");
-	CHECK(g_dir_test_probes == 1u &&
-		      g_dir_test_probe_slots == 2u * DIR_PAIR_PROBES,
-	      "a miss reads the same fixed run");
+	add_name(10123u, hit_name);
+	CHECK(dir_names_apply() == 0, "the index-cost set is applied");
+	ix0 = guard_index(0);
+	ix1 = guard_index(1);
+	CHECK(ix0 != NULL && ix1 != NULL, "both parents publish an index");
+	h = guard_hit(0, 123, hit_name, 14);
+	CHECK(h.idx == 0, "the hidden name is found");
+	CHECK(h.hash == ix0->name_hash[0],
+	      "the query hash is the first parent's stored hash(N)");
+	CHECK(dir_index_mask(ix0, ix0->mask_hash[0], 14) == 0,
+	      "the cold path finds the stored mask by hash(M)");
+	CHECK(dir_index_mask(ix1, ix0->mask_hash[0], 14) == DIR_HIT_NONE,
+	      "another parent's mask hash finds nothing here");
+	h = guard_hit(0, 123, miss_name, 14);
+	CHECK(h.idx == DIR_HIT_NONE, "the ordinary name is not found");
+	h = guard_hit(0, 124, hit_name, 14);
+	CHECK(h.idx == DIR_HIT_NONE,
+	      "a caller the name is not hidden from finds nothing");
 }
 
 /* A new token gives every name new stored mask bytes. */
@@ -776,8 +848,8 @@ int main(void)
 	check_matrix();
 	check_unconditional();
 	check_mask_lengths();
-	check_probe_cost();
-	check_hash_comes_from_the_entry();
+	check_index_cost();
+	check_hash_from_parent_index();
 	check_token();
 
 	// A new set replaces the old one.
