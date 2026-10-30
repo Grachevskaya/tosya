@@ -7,9 +7,9 @@
  *
  *   - the one walk preparation (tosya_dir_walk_last) probes the fixed run and
  *     reports the entry's stored mask bytes and hash(M), or the original qstr;
- *   - the cold path (the replaced ->lookup) turns a mask back into N, checks
- *     the precomputed hash, and leaves a negative dentry without asking the
- *     filesystem; every other name still reaches the original lookup.
+ *   - the cold path (the replaced ->lookup) checks the precomputed hash(M) and
+ *     hands the mask to the original lookup, which finds nothing and leaves the
+ *     negative dentry itself; every other name reaches that same lookup unchanged.
  *
  * The counters are bumped by the block itself under TOSYA_DIR_TEST, so the
  * "same work on both paths" assertions measure the code the kernel runs.
@@ -288,20 +288,36 @@ static const char *link_stub(struct dentry *dentry, struct inode *inode,
 	return NULL;
 }
 
+static const struct dir_index *guard_index(int parent);
+
 /*
- * The filesystem's own ->lookup. Only names the walk did not substitute as a
- * mask reach it, so it is the "visible child" lookup and nothing else.
+ * The filesystem's own ->lookup, modelled the way ext4, f2fs and kernfs answer:
+ * a name the directory holds is the visible child, and a name it does not hold is
+ * left as a negative entry by the filesystem itself (d_splice_alias(NULL, ...)).
+ * A mask is a name no directory can hold, so it is that second case.
  */
 static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 				  unsigned int flags)
 {
-	(void)dir;
+	const struct dir_index *ix = NULL;
+	int p;
+
 	(void)flags;
 	g_orig_calls++;
 	g_orig_len = dentry->d_name.len;
 	g_orig_hash = dentry->d_name.hash;
 	memcpy(g_orig_name, dentry->d_name.name, dentry->d_name.len);
 	g_orig_name[dentry->d_name.len] = '\0';
+	for (p = 0; p < NPARENT; p++)
+		if (&g_parent[p] == dir) {
+			ix = guard_index(p);
+			break;
+		}
+	if (ix != NULL && dir_index_mask(ix, dentry->d_name.hash,
+					 dentry->d_name.len) != DIR_HIT_NONE) {
+		d_add(dentry, NULL);
+		return NULL;
+	}
 	dentry->d_inode = &g_child;
 	return NULL;
 }
@@ -581,9 +597,9 @@ static void check_matrix(void)
 				CHECK(w.original == 0,
 				      "the hidden path points at the stored mask bytes");
 				CHECK(w.res == NULL && w.d_add_calls == 1,
-				      "the cold path leaves one negative dentry");
-				CHECK(w.orig_calls == 0,
-				      "the filesystem is never asked about a hidden name");
+				      "the filesystem leaves one negative dentry");
+				CHECK(w.orig_calls == 1,
+				      "the filesystem is asked about the mask, like any other name");
 				CHECK(memcmp(w.name,
 					     h.ix->set->arena + h.ent->mask_off,
 					     len) == 0,
@@ -683,8 +699,8 @@ static void check_mask_lengths(void)
 		add_name(10123u, name);
 		CHECK(dir_names_apply() == 0, "a one-name set is applied");
 		walk_one(0, name, &w, 1);
-		CHECK(w.hit == 1 && w.d_add_calls == 1 && w.orig_calls == 0,
-		      "every length is hidden through the walk");
+		CHECK(w.hit == 1 && w.d_add_calls == 1 && w.orig_calls == 1,
+		      "every length is hidden through the walk, and answered by the filesystem");
 		CHECK(w.len == len, "the mask has the name's length");
 		h = guard_hit(0, 123, name, len);
 		CHECK(h.ent != NULL && h.ent->len == len,
@@ -870,7 +886,7 @@ int main(void)
 		struct walk w;
 
 		walk_one(0, "com.hidden.one", &w, 1);
-		CHECK(w.hit == 1 && w.d_add_calls == 1 && w.orig_calls == 0,
+		CHECK(w.hit == 1 && w.d_add_calls == 1 && w.orig_calls == 1,
 		      "the new caller's hidden name is gone");
 	}
 

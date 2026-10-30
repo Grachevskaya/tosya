@@ -102,7 +102,7 @@ struct work {
 	/* the cold path (the replaced ->lookup) */
 	unsigned long slow;
 	unsigned long orig_lookup;
-	unsigned long negative_add; /* d_add(dentry, NULL) for a mask */
+	unsigned long negative_add; /* d_add(dentry, NULL), by the fs lookup */
 	unsigned long alloc, free;
 	unsigned long lock_read, unlock_read;
 	unsigned long lock_write, unlock_write;
@@ -318,13 +318,36 @@ static const char *link_stub(struct dentry *dentry, struct inode *inode,
 	return NULL;
 }
 
+/*
+ * The filesystem's own ->lookup, modelled the way ext4, f2fs and kernfs answer: a
+ * name the directory holds is the visible child, and a name it does not hold is
+ * left as a negative entry by the filesystem itself. A mask is a name no
+ * directory can hold, so it is that second case even when the child exists.
+ */
 static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 				  unsigned int flags)
 {
-	(void)dir;
+	const struct dir_index *ix = NULL;
+	u32 i;
+
 	(void)flags;
 	g_w.orig_lookup++;
+	for (i = 0; i < dir_guard_count(); i++) {
+		struct dir_guard *g = g_dir_guard[i];
+
+		if (g != NULL && g->inode == dir) {
+			ix = g->idx;
+			break;
+		}
+	}
+	if (ix != NULL && dir_index_mask(ix, dentry->d_name.hash,
+					 dentry->d_name.len) != DIR_HIT_NONE) {
+		d_add(dentry, NULL);
+		return NULL;
+	}
 	dentry->d_inode = g_fs_has_child ? &g_child : NULL;
+	if (dentry->d_inode == NULL)
+		d_add(dentry, NULL);
 	return NULL;
 }
 
@@ -611,18 +634,18 @@ int main(int argc, char **argv)
 	if (sc->hidden) {
 		CHECK(g_w.walk_hits == 1u,
 		      "the preparation substituted a hidden name");
-		CHECK(g_w.orig_lookup == 0u,
-		      "the filesystem is never asked about a hidden name");
+		CHECK(g_w.orig_lookup == 1u,
+		      "the filesystem is asked about the mask");
 		CHECK(g_w.negative_add == 1u,
-		      "the cold path left one negative entry");
+		      "the filesystem left one negative entry");
 		CHECK(g_w.slow == 1u, "the first walk took the cold path");
 	} else {
 		CHECK(g_w.walk_hits == 0u,
 		      "the preparation left the name alone");
 		CHECK(g_w.orig_lookup == 1u,
 		      "the filesystem was asked about the name");
-		CHECK(g_w.negative_add == 0u,
-		      "the cold path added nothing of its own");
+		CHECK(g_w.negative_add == (sc->fs_has ? 0u : 1u),
+		      "the filesystem leaves a negative entry only for a name it does not hold");
 	}
 
 	if (strcmp(mode, "both") == 0) {

@@ -21,9 +21,12 @@
  *
  * A mask that the dcache does not have takes the ordinary slow path. The
  * replaced ->lookup finds the entry by the dentry's hash and its stored mask
- * bytes, and leaves a negative dentry of its own (d_add(dentry, NULL)) without
- * asking the filesystem. The next fast walk finds that entry and answers
- * ENOENT. Every other name goes to the original lookup unchanged.
+ * bytes and hands the mask to the original lookup: the filesystem looks it up,
+ * finds nothing, and leaves the negative dentry an absent name leaves, with the
+ * revalidation state it gives its own entries. The first walk of a hidden name
+ * therefore costs what the first walk of an absent one costs, and every walk
+ * after it finds the same kind of entry. Every other name goes to the original
+ * lookup unchanged.
  *
  * The caller is the same identity the uid policy uses: the app id a process was
  * born with (tosya_tag_app()), never the uid it happens to run as now.
@@ -583,55 +586,20 @@ static struct dir_guard *dir_guard_of(struct inode *dir)
 }
 
 /*
- * d_add() is resolved by kallsyms instead of being taken as an undefined symbol:
- * the operation it performs is one dentry, but a direct reference would put a
- * new name in the module's undefined set that the previous build did not need.
- * The call is made after g_dir_sem and RCU are released, so the first lazy lookup
- * takes no lock the walk is already holding.
- */
-typedef void (*dir_d_add_t)(struct dentry *, struct inode *);
-static dir_d_add_t g_dir_d_add;
-
-static dir_d_add_t dir_d_add_get(void)
-{
-	dir_d_add_t fn = READ_ONCE(g_dir_d_add);
-
-	if (fn == NULL) {
-#ifdef TOSYA_DIR_TEST
-		fn = d_add;
-#else
-		fn = (dir_d_add_t)tosya_sym("d_add");
-#endif
-		WRITE_ONCE(g_dir_d_add, fn);
-	}
-	return fn;
-}
-
-static noinline
-#ifdef __KERNEL__
-	__nocfi
-#endif
-	void dir_negative_add(struct dentry *dentry)
-{
-	dir_d_add_t fn = dir_d_add_get();
-
-	if (fn != NULL)
-		fn(dentry, NULL);
-}
-
-/*
  * The copy's ->lookup.
  *
  * The fast walk has already turned a hidden name N into its mask M and put
  * hash(M) in nd->last; when the dcache had no entry for that pair, this is the
  * cold path that leaves one behind. The dentry it receives is a copy of M with
  * the entry's hash(M). The mask table finds the entry by that hash and the
- * stored mask bytes confirm it. The answer is then built here:
- * d_add(dentry, NULL) makes it the negative entry the next fast walk will find,
- * and NULL tells the walk "no such file". No filesystem lookup is made, so
- * hidden and absent still cost the same from the caller's side.
+ * stored mask bytes confirm it -- and the name is then handed to the table this
+ * inode had, like any other: the filesystem looks the mask up, finds nothing, and
+ * leaves the negative entry itself, so the first walk of a hidden name costs what
+ * the first walk of a name that was never installed costs. Nothing here marks that
+ * entry or second-guesses its revalidation: it is the filesystem's own, which is
+ * what keeps the two names on one path on every walk.
  *
- * Any other name goes to the table this inode had, unchanged.
+ * Any other name goes to the same table, unchanged.
  */
 static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags)
@@ -668,9 +636,19 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 		rcu_read_unlock();
 	}
 	if (mask) {
+		/*
+		 * A mask is a name no directory can hold, so the filesystem finds
+		 * nothing -- and it is the filesystem that leaves the negative entry,
+		 * after the same htree or tree lookup it makes for a name that was never
+		 * installed, and with the state its own revalidation needs. Answering a
+		 * mask here instead, with a negative dentry of this module's own, is what
+		 * made the first walk of a hidden name cheaper than the first walk of an
+		 * absent one; the answer is the filesystem's, exactly as it is for every
+		 * other name.
+		 */
+		res = g->orig->lookup(dir, dentry, flags);
 		up_read(&g_dir_sem);
-		dir_negative_add(dentry);
-		return NULL;
+		return res;
 	}
 	res = g->orig->lookup(dir, dentry, flags);
 	up_read(&g_dir_sem);
@@ -1295,12 +1273,6 @@ u32 tosya_dir_guard_count(void)
 
 int tosya_dir_init(void)
 {
-	/*
-	 * Resolve d_add() once, before any walk can take the cold path: the
-	 * lookup itself runs under g_dir_sem and must not go looking for symbols.
-	 */
-	if (dir_d_add_get() == NULL)
-		pr_warn("tosya: d_add is not resolvable; hidden names will not cache\n");
 	tosya_dir_refresh();
 	return 0;
 }

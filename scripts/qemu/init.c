@@ -441,6 +441,9 @@ static void load(const char *path)
 static int g_nomatch;
 static unsigned long long g_tprev;
 
+// The side-channel hunt (tosya.sc): its own translation unit, included here so one compile does it.
+#include "sidechannel.inc"
+
 int main(void)
 {
 	struct sockaddr_nl sa;
@@ -451,6 +454,7 @@ int main(void)
 	unsigned long long inos[NFILES];
 	struct rec recs[NFILES];
 	unsigned int inodes = 0, offered = 0, updates = 0;
+	int sc_mode;
 	int n, i;
 
 	int rc;
@@ -463,6 +467,8 @@ int main(void)
 	fs_mount("devtmpfs", "/dev", "devtmpfs");
 	fs_mount("proc", "/proc", "proc");
 	fs_mount("sysfs", "/sys", "sysfs");
+	// The command line is only readable once proc is up, which is why this is not a declaration.
+	sc_mode = cmdline_has("tosya.sc");
 	/*
 	 * The files are on a disk, not in the initramfs: their inode numbers have to be the same ones
 	 * a second look would find, and a tmpfs hands out new numbers from a counter every time.
@@ -508,8 +514,9 @@ int main(void)
 	 * The ratio a native-root detector reads: syscall 45 is truncate on an unpatched kernel, and the
 	 * two shapes are a long absolute path and an empty one. The point of this module's fast path is
 	 * that it adds nothing that grows with the name, so the ratio must stay where the kernel puts it.
+	 * The side-channel run has its own timer and skips this one.
 	 */
-	{
+	if (!sc_mode) {
 		char longpath[128];
 		char shortpath[33];
 		enum { ITER = 20000 };
@@ -664,6 +671,10 @@ int main(void)
 	g_tprev = now_us();
 	printf("init: after push: inodes=%u offered=%u updates=%u\n", inodes,
 	       offered, updates);
+
+	// The side-channel hunt: the whole run is its own experiments, and it powers off at the end.
+	if (sc_mode)
+		sc_main();
 
 	/*
 	 * The directory half. The records above named this process's own apk, and the open loop below
