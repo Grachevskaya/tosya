@@ -300,11 +300,13 @@ def main() -> int:
               "ex_hidden", "ex_absent", "ex_fresh"):
         key = ("G", g, 0)
         rows.append([g, cell(three(runs, key))])
+    gpair = paired(runs, ("G", "cg_hidden", 0), ("G", "cg_absent", 0))
     table("G 两个文件系统上的同形对比（单次查询，us/lookup）",
           ["group", "us/lookup"], rows,
           "cg_* 是 /sys/fs/cgroup/apps（kernfs），sys_* 是 /sys/fs/cgroup/system（kernfs），"
           "ex_* 是 /data/user/0（ext4）。*_fresh 是**从没查过**的普通不存在名，"
-          "它的代价就是一次完全 miss 的 dcache 查找。")
+          "它的代价就是一次完全 miss 的 dcache 查找。"
+          f"同轮配对 cg_hidden - cg_absent = {dcell(gpair)} ns（判据 |Δ| ≤ 500 ns）。")
 
     # ---- K: the yardstick ---------------------------------------------------
     rows = []

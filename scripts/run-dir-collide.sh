@@ -6,9 +6,10 @@
 # full_name_hash() and a filesystem model that answers by name bytes.  Everything is
 # built into build/ only; src/ is not touched.
 #
-# The wide-key scenario is the acceptance run for the 128-bit key: the old
-# same-hash/same-len construction must now be visible, the four values are checked
-# one at a time, and real hidden names at len 1, 8, 9, 14, 16 and 255 still hide.
+# The wide-key and mix-key scenarios are the acceptance run for the 128-bit key:
+# the old same-hash/same-len construction must stay visible, a candidate that keeps
+# len/head8/tail8 and changes only the middle must stay visible, the four values
+# are checked one at a time, and every real hidden name at len 1..255 still hides.
 #
 # Usage: scripts/run-dir-collide.sh [--quick] [--threads N]
 #   --quick skips the 2^32 collision search and the RCU/lifetime scenarios.
@@ -46,15 +47,20 @@ echo " scripts/run-collide-qemu.sh -- its output is compared with this table)"
 
 echo
 echo "== scenarios (plain build) =="
-echo "(pair-capacity and pair-reach assert the design claim and fail: that is finding P0-a,"
-echo " not a broken harness; capacity-matrix has the numbers)"
+fail=0
 for sc in $scenarios; do
   case "$sc" in
     collide-*|wide-key) [ "$quick" = 1 ] && continue ;;
     rcu-republish|lifecycle) [ "$quick" = 1 ] && continue ;;
   esac
-  "$plain" "$sc" --threads "$threads" 2>&1 | sed "s/^/$sc /" || true
+  set +e
+  out=$("$plain" "$sc" --threads "$threads" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" | sed "s/^/$sc /"
+  [ "$rc" = 0 ] || { echo "FAIL $sc (exit $rc)" >&2; fail=1; }
 done
+[ "$fail" = 0 ] || exit 1
 
 echo
 echo "== the same scenarios under ASan/UBSan (memory faults are the point) =="
@@ -65,8 +71,6 @@ for sc in $scenarios; do
     wide-key) continue ;;
     collide-*) [ "$quick" = 1 ] && continue ;;
   esac
-  # rcu-republish and lifecycle are *expected* to fault: their output is the
-  # report's evidence, so the exit status is recorded instead of failing the run.
   set +e
   out=$("$asan" "$sc" --threads "$threads" 2>&1)
   rc=$?
@@ -75,6 +79,8 @@ for sc in $scenarios; do
     echo "asan,$sc,clean"
   else
     echo "asan,$sc,rc=$rc"
-    printf '%s\n' "$out" | grep -E 'ERROR: AddressSanitizer|#[0-9]+ .*(dir_block|dir_hook)|freed by|allocated by' | head -8 | sed "s/^/  $sc /"
+    printf '%s\n' "$out" | grep -E 'ERROR: AddressSanitizer|runtime error|#[0-9]+ .*(dir_block|dir_hook)|freed by|allocated by' | head -8 | sed "s/^/  $sc /"
+    fail=1
   fi
 done
+[ "$fail" = 0 ] || exit 1

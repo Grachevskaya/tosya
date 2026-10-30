@@ -25,8 +25,8 @@ WANTED = (
     ("hash_iters", "while (len--)", 1),
     ("hidden_calls", "static u32 dir_index_hidden(", 1),
     ("pair_runs", "for (k = 0; k < 2u; k++) {", 1),
-    ("pair_reads", "const u32 pair = ix->pair[pos];", 1),
-    ("name_hash_reads", "const bool same = (pair != 0u) &", 1),
+    ("pair_reads", "const struct dir_pair *pair = &ix->pair[pos];", 1),
+    ("name_hash_reads", "const bool same = (pair->ent != 0u) &", 1),
     ("pair_visits", "hit = same ? at : hit;", 1),
     ("guard_visits",
      "if (g != NULL && g->inode == dir && dir->i_op == &g->iop)", 1),
@@ -35,7 +35,7 @@ WANTED = (
     ("mask_find_calls", "static u32 dir_index_mask(const struct dir_index *ix,",
      1),
     ("index_build_calls", "static struct dir_index *dir_index_build(", 1),
-    ("index_publish_calls", "ix->name_key[i].hash_len =", 1),
+    ("index_publish_calls", "ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);", 1),
 )
 
 

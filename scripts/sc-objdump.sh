@@ -34,8 +34,8 @@ for fn in tosya_lookup_fast_hook tosya_dir_walk_last; do
   if printf '%s' "$calls" | grep -qE "$forbidden"; then
     printf '%-24s ^^ FORBIDDEN IN A QUERY\n' ""
   fi
-  printf '%s\n' "$body" | grep -E 'mov[[:space:]]+w[0-9]+, #0x10' |
-    sed 's/^[[:space:]]*/   loop bound: /'
+  printf '%s\n' "$body" | grep -E 'mov[[:space:]]+w[0-9]+, #0x4' |
+    sed 's/^[[:space:]]*/   DIR_PAIR_PROBES bound: /'
 done
 
 echo
@@ -51,5 +51,6 @@ printf '%s\n' "$dis" | awk -v sym="$sym" '
 
 echo
 echo "== what a warm query reads (gcov, scripts/run-dir-work-test.sh --quick)"
-echo "   two runs of DIR_PAIR_PROBES slots: 32 pair reads, 32 name_hash reads, 32 hit selects,"
-echo "   0 calls to dir_hash (0 iterations of the FNV loop), and no entry to the cold path."
+echo "   two runs of DIR_PAIR_PROBES slots: 8 pair reads, 8 128-bit comparisons, 8 hit"
+echo "   selects, 0 calls to dir_hash (0 iterations of the FNV loop), 0 allocator or"
+echo "   full_name_hash or memcmp calls, and no entry to the cold path."

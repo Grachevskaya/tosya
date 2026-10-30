@@ -8,7 +8,9 @@
 # harness's implementation (scripts/dir_collide_test.c), so a collision the host
 # constructs is a collision the kernel sees.  That pair is the wide-key assertion:
 # the colliding name must now be visible (its head8/tail8 differ) while the hidden
-# name must answer ENOENT even though a directory with its bytes exists.
+# name must answer ENOENT even though a directory with its bytes exists.  The same
+# init then builds the mix-key assertion: len 20/32/64 hidden names, 30 candidates
+# each that keep both edges and change only the middle, all visible.
 #
 # Usage: scripts/run-collide-qemu.sh [kmi] [clang-dir]
 #   default: android14-6.1 clang-r487747c
@@ -99,5 +101,14 @@ if grep -q 'init: collide: wide-key assertion ok' "$root/qemu.log"; then
   echo "wide-key: PASS (candidate visible, hidden name ENOENT)"
 else
   echo "wide-key: FAIL (no 'wide-key assertion ok' in $root/qemu.log)" >&2
+  exit 1
+fi
+echo
+echo "== the mix-key assertion"
+grep -E 'init: mixkey:' "$root/qemu.log" || true
+if grep -q 'init: mixkey: assertion ok' "$root/qemu.log"; then
+  echo "mix-key: PASS (same len and both edges, middle changed: visible)"
+else
+  echo "mix-key: FAIL (no 'mixkey assertion ok' in $root/qemu.log)" >&2
   exit 1
 fi

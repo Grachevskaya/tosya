@@ -978,7 +978,8 @@ static void scenario_wide_key(void)
 	long tried = 0;
 	u32 rounds = 0;
 	u32 i, j, hit, same_head, same_tail, bad_rc;
-	u32 ent;
+	u32 ent, nhash, mhash;
+	const u8 *mask;
 	u64 head, tail;
 	char pb[300];
 
@@ -1052,36 +1053,38 @@ static void scenario_wide_key(void)
 	ent = DIR_HIT_NONE;
 	head = dir_head8((const u8 *)hidden, len);
 	tail = dir_tail8((const u8 *)hidden, len);
+	nhash = vfs_hash_at(PARENT, (const u8 *)hidden, len);
 	for (i = 0; i < ix->nent; i++)
-		if (dir_key_hash(&ix->name_key[i]) ==
-			    vfs_hash_at(PARENT, (const u8 *)hidden, len) &&
-		    dir_key_len(&ix->name_key[i]) == len &&
-		    ix->name_key[i].head8 == head &&
-		    ix->name_key[i].tail8 == tail) {
+		if (ix->name_hash[i] == nhash && ix->set->ent[i].len == len &&
+		    ix->name_key[i].w0 == dir_key_make(ix->key0, ix->key1,
+						       nhash, len, head, tail)
+						  .w0 &&
+		    ix->name_key[i].w1 == dir_key_make(ix->key0, ix->key1,
+						       nhash, len, head, tail)
+						  .w1) {
 			ent = i;
 			break;
 		}
 	CHECK(ent != DIR_HIT_NONE, "the hidden name has an entry");
-	CHECK(dir_index_hidden(ix, 123, dir_key_hash(&ix->name_key[ent]), len,
-			       head, tail) == ent,
+	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head, tail) ==
+		      ent,
 	      "all four values select the entry");
-	CHECK(dir_index_hidden(ix, 123, dir_key_hash(&ix->name_key[ent]), len,
-			       head ^ 1u, tail) == DIR_HIT_NONE,
+	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head ^ 1u,
+			       tail) == DIR_HIT_NONE,
 	      "the same hash, len and tail8 but another head8 is not the entry");
-	CHECK(dir_index_hidden(ix, 123, dir_key_hash(&ix->name_key[ent]), len,
-			       head, tail ^ 1u) == DIR_HIT_NONE,
+	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head,
+			       tail ^ 1u) == DIR_HIT_NONE,
 	      "the same hash, len and head8 but another tail8 is not the entry");
-	CHECK(dir_index_mask(ix, dir_key_hash(&ix->mask_key[ent]), len,
-			     ix->mask_key[ent].head8,
-			     ix->mask_key[ent].tail8) == ent,
+	mask = ix->set->arena + ix->set->ent[ent].mask_off;
+	mhash = ix->mask_hash[ent];
+	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len),
+			     dir_tail8(mask, len)) == ent,
 	      "the cold path's four values select the mask entry");
-	CHECK(dir_index_mask(ix, dir_key_hash(&ix->mask_key[ent]), len,
-			     ix->mask_key[ent].head8 ^ 1u,
-			     ix->mask_key[ent].tail8) == DIR_HIT_NONE,
+	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len) ^ 1u,
+			     dir_tail8(mask, len)) == DIR_HIT_NONE,
 	      "the cold path does not find a mask by hash and len alone");
-	CHECK(dir_index_mask(ix, dir_key_hash(&ix->mask_key[ent]), len,
-			     ix->mask_key[ent].head8,
-			     ix->mask_key[ent].tail8 ^ 1u) == DIR_HIT_NONE,
+	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len),
+			     dir_tail8(mask, len) ^ 1u) == DIR_HIT_NONE,
 	      "the cold path does not find a mask by hash, len and head8 alone");
 
 	/* 30 names with the same head8 and another tail8. */
@@ -1138,6 +1141,91 @@ static void scenario_wide_key(void)
 	}
 }
 
+/*
+ * The mixed key: a candidate that keeps the hidden name's length and both
+ * eight-byte edges, and changes only the middle, must not be hidden. Its VFS
+ * hash is different, and the 128-bit key is the only thing the probe compares;
+ * the same len/head8/tail8 is exactly the shape the old key compared word for
+ * word, so this is the construction the (hash, len, head8, tail8) -> 128 bits
+ * fold is there to answer.
+ */
+static void scenario_mix_key(void)
+{
+	static const u32 lens[] = { 20u, 32u, 64u };
+	const struct dir_index *ix;
+	struct walkres w;
+	u8 base[TOSYA_NAME_MAX + 1];
+	u8 cand[30][TOSYA_NAME_MAX + 1];
+	u32 li, i, j;
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	for (li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+		const u32 len = lens[li];
+
+		for (i = 0; i < len; i++)
+			base[i] = (u8)('a' + ((i * 7u + li * 3u) % 26u));
+		base[len] = 0;
+		CHECK(dir_stage_add(123, base, len) == 0,
+		      "a mix-key hidden name is staged");
+	}
+	CHECK(apply() == 0, "the mix-key set applied");
+	ix = g_dir_guard[0]->idx;
+	CHECK(ix != NULL, "the parent has an index");
+
+	for (li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+		const u32 len = lens[li];
+		const u32 mid = len - 16u;
+		u64 head, tail;
+		u32 hit = 0, bad_rc = 0, same_head = 0, same_tail = 0;
+		u32 index_hits = 0;
+
+		for (i = 0; i < len; i++)
+			base[i] = (u8)('a' + ((i * 7u + li * 3u) % 26u));
+		base[len] = 0;
+		head = dir_head8(base, len);
+		tail = dir_tail8(base, len);
+		fs_add(base, len);
+		w = walk_at(PARENT, base, len, 123, 0);
+		printf("csv,mixkey,hidden,len=%u,hit=%d,rc=%d\n", len, w.hit,
+		       w.rc);
+		CHECK(w.hit == 1 && w.rc == -ENOENT,
+		      "the mix-key hidden name is hidden");
+
+		/* 30 candidates: len and both edges fixed, only the middle moves. */
+		for (j = 0; j < 30u; j++) {
+			u32 v = j + 1u;
+
+			memcpy(cand[j], base, len);
+			for (i = 0; i < 4u && i < mid; i++) {
+				cand[j][8u + i] = (u8)('a' + (v % 26u));
+				v /= 26u;
+			}
+			cand[j][len] = 0;
+			/* Never test the hidden name itself. */
+			if (memcmp(cand[j], base, len) == 0)
+				cand[j][8u] = cand[j][8u] == 'a' ? 'b' : 'a';
+			same_head += dir_head8(cand[j], len) == head;
+			same_tail += dir_tail8(cand[j], len) == tail;
+			fs_add(cand[j], len);
+			w = walk_at(PARENT, cand[j], len, 123, 0);
+			hit += w.hit;
+			bad_rc += w.rc != 0;
+			index_hits += dir_index_hidden(
+					      ix, 123,
+					      vfs_hash_at(PARENT, cand[j], len),
+					      len, dir_head8(cand[j], len),
+					      dir_tail8(cand[j], len)) !=
+				      DIR_HIT_NONE;
+		}
+		printf("csv,mixkey,len=%u,count=30,hit=%u,rc_nonzero=%u,index_hits=%u,same_head8=%u,same_tail8=%u\n",
+		       len, hit, bad_rc, index_hits, same_head, same_tail);
+		CHECK(hit == 0 && bad_rc == 0 && index_hits == 0 &&
+			      same_head == 30u && same_tail == 30u,
+		      "same len and both edges, different middle: not hidden");
+	}
+}
+
 u32 g_dir_names_count_for_test(void)
 {
 	const struct dir_names *s = g_dir_names;
@@ -1184,8 +1272,8 @@ static void scenario_pair_capacity(void)
 	      "every caller that hides the name has it hidden (this is the claim)");
 	CHECK(g_dir_guard[0]->idx != NULL, "the index exists");
 	CHECK((1u << g_dir_guard[0]->idx->bits) >=
-		      2u * g_dir_names_count_for_test(),
-	      "the pair table is at most half full");
+		      4u * g_dir_names_count_for_test(),
+	      "the pair table is filled to at most a quarter");
 }
 
 /*
@@ -1313,9 +1401,9 @@ static void scenario_capacity_matrix(void)
 static void scenario_pair_reach(void)
 {
 	/*
-	 * The builder guarantees a 16-probe reach for the *set's* table and, since the
-	 * index is sized from the pairs, proves it for the index too: every published pair
-	 * is asked for here from where a query starts, for several shapes.
+	 * The builder sizes the index from the pairs and proves every published pair
+	 * is reachable inside the query's fixed DIR_PAIR_PROBES run: every pair is
+	 * asked for here from where a query starts, for several shapes.
 	 */
 	static const char *const names[] = {
 		"com.hidden.one", "uid_10350", "uid_10124",
@@ -1351,25 +1439,34 @@ static void scenario_pair_reach(void)
 			pairs++;
 			app = DIR_PAIR_APP(pair);
 			ent = DIR_PAIR_ENT(pair) - 1u;
-			pos = dir_pair_hash(app,
-					    dir_key_hash(&ix->name_key[ent]),
-					    dir_key_len(&ix->name_key[ent])) &
-			      ((1u << ix->bits) - 1u);
-			for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
-				if (ix->pair[pos] == pair) {
-					found = 1;
-					break;
+			{
+				const struct dir_key key =
+					dir_pair_key(&ix->name_key[ent], app);
+
+				pos = (u32)key.w0 & ((1u << ix->bits) - 1u);
+				for (probe = 0; probe < DIR_PAIR_PROBES;
+				     probe++) {
+					const struct dir_pair *at =
+						&ix->pair[pos];
+
+					if (at->ent == ent + 1u &&
+					    at->key.w0 == key.w0 &&
+					    at->key.w1 == key.w1) {
+						found = 1;
+						break;
+					}
+					pos = (pos + 1u) &
+					      ((1u << ix->bits) - 1u);
 				}
-				pos = (pos + 1u) & ((1u << ix->bits) - 1u);
 			}
 			if (!found)
 				missing++;
 		}
-		printf("csv,reach,callers=%u,names=%u,pairs=%u,index_bits=%u,index_slots=%u,unreachable_in_16=%u\n",
-		       ncalls, nnames, pairs, ix->bits, 1u << ix->bits,
-		       missing);
+		printf("csv,reach,callers=%u,names=%u,pairs=%u,index_bits=%u,index_slots=%u,unreachable=%u,probes=%u\n",
+		       ncalls, nnames, pairs, ix->bits, 1u << ix->bits, missing,
+		       DIR_PAIR_PROBES);
 		CHECK(missing == 0,
-		      "every published pair is reachable in 16 probes");
+		      "every published pair is reachable in the fixed run");
 	}
 }
 
@@ -1439,32 +1536,37 @@ static void scenario_mask_table(void)
 	CHECK(apply() == 0, "the set applied");
 	ix = g_dir_guard[0]->idx;
 	for (i = 0; i < ix->nent; i++) {
-		u32 got = dir_index_mask(ix, dir_key_hash(&ix->mask_key[i]),
-					 dir_key_len(&ix->mask_key[i]),
-					 ix->mask_key[i].head8,
-					 ix->mask_key[i].tail8);
+		const u8 *m = ix->set->arena + ix->set->ent[i].mask_off;
+		const u32 ml = ix->set->ent[i].len;
+		u32 got = dir_index_mask(ix, ix->mask_hash[i], ml,
+					 dir_head8(m, ml), dir_tail8(m, ml));
 
 		if (got != DIR_HIT_NONE)
 			hits++;
 	}
 	printf("csv,masks,nent=%u,found=%d,mask_hash_is_vfs_hash_of_mask=%d\n",
 	       ix->nent, hits,
-	       dir_key_hash(&ix->mask_key[0]) ==
+	       ix->mask_hash[0] ==
 		       vfs_hash_at(PARENT,
 				   g_dir_names->arena +
 					   g_dir_names->ent[0].mask_off,
 				   g_dir_names->ent[0].len));
 	CHECK(hits == (int)ix->nent, "every stored mask is found by its hash");
 	/* hash(M) and len(M) alone are not the key either: the edges are compared. */
-	mh = dir_key_hash(&ix->mask_key[0]);
-	CHECK(dir_index_mask(ix, mh, dir_key_len(&ix->mask_key[0]),
-			     ix->mask_key[0].head8 ^ 1u,
-			     ix->mask_key[0].tail8) == DIR_HIT_NONE,
-	      "a wrong mask head8 does not select an entry");
-	CHECK(dir_index_mask(ix, mh, dir_key_len(&ix->mask_key[0]),
-			     ix->mask_key[0].head8,
-			     ix->mask_key[0].tail8 ^ 1u) == DIR_HIT_NONE,
-	      "a wrong mask tail8 does not select an entry");
+	{
+		const u8 *m = ix->set->arena + ix->set->ent[0].mask_off;
+		const u32 ml = ix->set->ent[0].len;
+		const u64 mh_head = dir_head8(m, ml);
+		const u64 mh_tail = dir_tail8(m, ml);
+
+		mh = ix->mask_hash[0];
+		CHECK(dir_index_mask(ix, mh, ml, mh_head ^ 1u, mh_tail) ==
+			      DIR_HIT_NONE,
+		      "a wrong mask head8 does not select an entry");
+		CHECK(dir_index_mask(ix, mh, ml, mh_head, mh_tail ^ 1u) ==
+			      DIR_HIT_NONE,
+		      "a wrong mask tail8 does not select an entry");
+	}
 	/* Both branches ask the filesystem the same thing. */
 	fs_reset();
 	fs_add((const u8 *)hidden, len);
@@ -1488,6 +1590,36 @@ static void scenario_boundaries(void)
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
+	/*
+	 * Every length 1..255, including the 8/16/17 boundaries where head8 and
+	 * tail8 stop being the same word or start to overlap: each is staged as a
+	 * hidden name and found by the fixed probe run.
+	 */
+	{
+		u8 nm[TOSYA_NAME_MAX + 1];
+		u32 hit = 0, len, k;
+
+		dir_stage_reset();
+		for (len = 1; len <= TOSYA_NAME_MAX; len++) {
+			for (k = 0; k < len; k++)
+				nm[k] = (u8)('a' + ((k * 7u + len) % 26u));
+			nm[len] = 0;
+			CHECK(dir_stage_add(123, nm, len) == 0,
+			      "a name of every length is staged");
+		}
+		CHECK(apply() == 0, "the all-lengths set applied");
+		for (len = 1; len <= TOSYA_NAME_MAX; len++) {
+			for (k = 0; k < len; k++)
+				nm[k] = (u8)('a' + ((k * 7u + len) % 26u));
+			nm[len] = 0;
+			hit += walk_at(PARENT, nm, len, 123, 0).hit;
+		}
+		printf("csv,bound,all-lengths,count=%u,hit=%u,miss=%u\n",
+		       (u32)TOSYA_NAME_MAX, hit, (u32)TOSYA_NAME_MAX - hit);
+		CHECK(hit == (u32)TOSYA_NAME_MAX,
+		      "a hidden name of every length 1..255 is found");
+		dir_stage_reset();
+	}
 	/* len 255: staged, then looked up. */
 	for (i = 0; i < TOSYA_NAME_MAX; i++)
 		big[i] = (u8)('a' + (i % 26));
@@ -1678,10 +1810,11 @@ static void *late_reader(void *arg)
 	 * only the grace period keeps the memory here, and ASan is what says whether it
 	 * did.
 	 */
-	v = ix->pair[0] ^ ix->mask_slot[0] ^ (u32)ix->name_key[0].hash_len ^
-	    (u32)ix->name_key[0].head8 ^ (u32)ix->name_key[0].tail8 ^
-	    (u32)ix->mask_key[0].hash_len ^ (u32)ix->mask_key[0].head8 ^
-	    (u32)ix->mask_key[0].tail8 ^ (u32)ix->nent;
+	v = (u32)ix->pair[0].key.w0 ^ (u32)ix->pair[0].key.w1 ^
+	    ix->pair[0].ent ^ ix->mask_slot[0] ^ (u32)ix->name_key[0].w0 ^
+	    (u32)ix->name_key[0].w1 ^ (u32)ix->mask_key[0].w0 ^
+	    (u32)ix->mask_key[0].w1 ^ ix->name_hash[0] ^ ix->mask_hash[0] ^
+	    ix->nent;
 	atomic_store(&g_runs_during_read, atomic_load(&g_rcu_runs));
 	rcu_read_unlock();
 	printf("csv,rcu,reader_read=%u\n", (unsigned)v);
@@ -1933,6 +2066,7 @@ static const struct {
 	{ "collide-false-positive", scenario_collide_false_positive },
 	{ "collide-set-duplicate", scenario_collide_set_duplicate },
 	{ "wide-key", scenario_wide_key },
+	{ "mix-key", scenario_mix_key },
 	{ "pair-capacity", scenario_pair_capacity },
 	{ "capacity-matrix", scenario_capacity_matrix },
 	{ "pair-reach", scenario_pair_reach },

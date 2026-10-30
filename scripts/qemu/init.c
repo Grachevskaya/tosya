@@ -444,6 +444,34 @@ static unsigned long long g_tprev;
 // The side-channel hunt (tosya.sc): its own translation unit, included here so one compile does it.
 #include "sidechannel.inc"
 
+#ifdef COLLIDE_PROBE
+/* The mix-key names: len and both eight-byte edges fixed, only the middle moves. */
+static void mix_base(char *out, unsigned int len, unsigned int tag)
+{
+	unsigned int i;
+
+	for (i = 0; i < len; i++)
+		out[i] = (char)('a' + ((i * 7u + tag * 3u) % 26u));
+	out[len] = 0;
+}
+
+static void mix_cand(char *out, const char *base, unsigned int len,
+		     unsigned int j)
+{
+	unsigned int mid = len - 16u;
+	unsigned int i, v = j + 1u;
+
+	memcpy(out, base, len);
+	out[len] = 0;
+	for (i = 0; i < 4u && i < mid; i++) {
+		out[8u + i] = (char)('a' + (v % 26u));
+		v /= 26u;
+	}
+	if (memcmp(out, base, len) == 0)
+		out[8] = out[8] == 'a' ? 'b' : 'a';
+}
+#endif
+
 int main(void)
 {
 	struct sockaddr_nl sa;
@@ -1189,6 +1217,99 @@ int main(void)
 						printf("init: collide: wide-key assertion ok\n");
 				}
 			}
+		}
+	}
+
+	/*
+	 * The mixed key's construction in the real kernel: three hidden names of
+	 * len 20, 32 and 64, and 30 candidates each that keep len and both edges
+	 * and change only the middle. The candidates must stay visible; the hidden
+	 * names must answer ENOENT although their directories exist.
+	 */
+	{
+		enum { MIX_N = 3, MIX_C = 30 };
+		static const unsigned int lens[MIX_N] = { 20u, 32u, 64u };
+		char base[MIX_N][96];
+		char hpath[MIX_N][160];
+		const char *names[MIX_N];
+		unsigned int who[MIX_N];
+		pid_t kid;
+		int i, j, r;
+
+		for (i = 0; i < MIX_N; i++) {
+			char path[160];
+
+			mix_base(base[i], lens[i], (unsigned int)i);
+			snprintf(hpath[i], sizeof(hpath[i]),
+				 "/sys/fs/cgroup/apps/%s", base[i]);
+			snprintf(path, sizeof(path), "/sys/fs/cgroup/apps/%s",
+				 base[i]);
+			r = mkdir(path, 0755);
+			printf("init: mixkey: mkdir hidden len=%u -> %d (%s)\n",
+			       lens[i], r, r ? strerror(errno) : "ok");
+			if (r != 0)
+				g_fail = 1;
+			names[i] = base[i];
+			who[i] = 10000u + 123u;
+		}
+		r = push_names(names, who, MIX_N);
+		printf("init: mixkey: names push -> %d\n", r);
+		if (r != 0)
+			g_fail = 1;
+		for (i = 0; i < MIX_N; i++)
+			for (j = 0; j < MIX_C; j++) {
+				char cand[96];
+				char path[160];
+
+				mix_cand(cand, base[i], lens[i],
+					 (unsigned int)j);
+				snprintf(path, sizeof(path),
+					 "/sys/fs/cgroup/apps/%s", cand);
+				r = mkdir(path, 0755);
+				if (r != 0) {
+					printf("init: mixkey: mkdir candidate %s -> %d (%s)\n",
+					       cand, r, strerror(errno));
+					g_fail = 1;
+				}
+			}
+		kid = fork();
+		if (kid == 0) {
+			int bad = 0;
+
+			if (setuid(10000u + 123u) != 0)
+				_exit(2);
+			for (i = 0; i < MIX_N; i++) {
+				struct stat d;
+
+				errno = 0;
+				if (stat(hpath[i], &d) == 0 || errno != ENOENT)
+					bad++;
+				for (j = 0; j < MIX_C; j++) {
+					char cand[96];
+					char path[160];
+
+					mix_cand(cand, base[i], lens[i],
+						 (unsigned int)j);
+					snprintf(path, sizeof(path),
+						 "/sys/fs/cgroup/apps/%s",
+						 cand);
+					errno = 0;
+					if (stat(path, &d) != 0)
+						bad++;
+				}
+			}
+			printf("init: mixkey: candidates=%d,bad=%d\n",
+			       MIX_N * MIX_C, bad);
+			_exit(bad ? 1 : 0);
+		}
+		if (kid > 0) {
+			int st = 0;
+
+			waitpid(kid, &st, 0);
+			if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+				g_fail = 1;
+			else
+				printf("init: mixkey: assertion ok\n");
 		}
 	}
 #endif

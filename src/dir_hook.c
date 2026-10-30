@@ -17,10 +17,11 @@
  * times for every name, then selects -- with conditional selects, not branches
  * -- the entry's stored mask bytes and precomputed hash(M), or the original
  * bytes and hash. The mask is generated once at publication and kept in the
- * entry; the hook never hashes or builds it. The probe compares the hash the
- * VFS already computed, the length, and the name's first and last eight bytes:
- * the two fixed-size words are what makes a 32-bit hash collision cost another
- * 96 bits, and reading them is at most eight iterations each, never len.
+ * entry; the hook never hashes or builds it. Publication folds the hash the
+ * VFS already computed, the length and the name's first and last eight bytes
+ * into one 128-bit key; a query makes the same key from the same four values
+ * and compares two 64-bit words. Reading the edges is at most eight iterations
+ * each, never len.
  *
  * A mask that the dcache does not have takes the ordinary slow path. The
  * replaced ->lookup finds the entry by the dentry's hash and its stored mask
@@ -73,12 +74,14 @@ struct dir_ent {
 };
 
 /*
- * How many pair slots one query reads. The table is built so that every
- * (caller, name) pair is reachable within this many probes, and a query always
- * walks exactly this many and never stops early: a hidden name and a name that
- * is not in the set cost the same number of probes.
+ * How many pair slots one query reads. Each pair has a direct home slot (its key's
+ * w0 selects it), and the table is kept at most a quarter full, so the first probe
+ * is the one that answers almost always; a short linear run covers the rest, and
+ * publication proves every pair is inside it. A query still walks exactly this
+ * many slots and never stops early, so a hidden name and a name that is not in the
+ * set cost the same number of probes.
  */
-#define DIR_PAIR_PROBES 16u
+#define DIR_PAIR_PROBES 4u
 
 /*
  * A pair slot is the caller and the entry index + 1, packed into one word: the
@@ -102,6 +105,8 @@ struct dir_ent {
  * walk can still be using a pointer into its mask bytes.
  */
 struct dir_names {
+	u64 key0; // this set's token, mixed into every key
+	u64 key1;
 	u32 nent; // distinct names
 	u32 pair_bits; // pair table: 1 << pair_bits slots
 	u32 mask_bits; // cold-path mask table: 1 << mask_bits slots
@@ -120,17 +125,23 @@ struct dir_names {
  * what finds it, because each inode has a copy of its own.
  */
 /*
- * One entry's key. A query compares the hash, the length and the name's first
- * and last eight bytes; packing them side by side makes one probe load one
- * fixed-size key. Nothing is folded into a shorter digest: hash, len, head8 and
- * tail8 are each compared exactly, so a name that shares the 32-bit hash and
- * length but differs anywhere in the sixteen edge bytes still has to match 128
- * fixed bits before it is treated as hidden.
+ * One key: the name's hash, length, head8 and tail8 folded into 128 bits by
+ * dir_key_make(). A probe compares w0 and w1 and nothing else -- no bytes, no
+ * length and no second hash.
  */
 struct dir_key {
-	u64 hash_len; // (len << 32) | full_name_hash(parent, name)
-	u64 head8; // the name's first eight bytes, little endian
-	u64 tail8; // the name's last eight bytes, little endian
+	u64 w0;
+	u64 w1;
+};
+
+/*
+ * One pair slot: the caller-and-name key and the entry it answers with. The
+ * entry index is stored beside the key, not in it: all 128 bits stay available
+ * for the comparison, and zero in @ent is the empty slot.
+ */
+struct dir_pair {
+	struct dir_key key;
+	u32 ent; // entry index + 1, 0 = empty
 };
 
 /*
@@ -148,12 +159,16 @@ struct dir_key {
  */
 struct dir_index {
 	const struct dir_names *set;
+	u64 key0; // the set's token, copied so a query loads it from here
+	u64 key1;
 	u32 nent;
 	u32 bits;
-	u32 *pair; // [1 << bits] DIR_PAIR_MAKE(app, entry + 1)
+	struct dir_pair *pair; // [1 << bits] keyed by the caller and the name
 	u32 *mask_slot; // [1 << bits] entry index + 1
-	struct dir_key *name_key; // [nent] hash, len and both edges
-	struct dir_key *mask_key; // [nent] hash, len and both edges of the mask
+	struct dir_key *name_key; // [nent] the name's 128-bit key
+	struct dir_key *mask_key; // [nent] the mask's 128-bit key
+	u32 *name_hash; // [nent] full_name_hash(parent, name)
+	u32 *mask_hash; // [nent] full_name_hash(parent, mask)
 	struct rcu_head rcu;
 };
 
@@ -307,6 +322,45 @@ static u64 dir_mix64(u64 x)
 }
 
 /*
+ * One name's key, made by the same function at publication and at query. The four
+ * values a query has -- the VFS hash, the length, the first and last eight bytes --
+ * are folded through a splitmix64 chain with the module's token; the result is two
+ * words that a probe compares and nothing else. With the token unknown, a name that
+ * matches both words is a 128-bit target, not a 32-bit hash.
+ */
+static inline struct dir_key dir_key_make(u64 key0, u64 key1, u32 hash, u32 len,
+					  u64 head8, u64 tail8)
+{
+	struct dir_key k;
+	const u64 hl = ((u64)len << 32) | hash;
+	const u64 h = head8 ^ ((head8 << 1) | (head8 >> 63));
+	const u64 t = tail8 ^ ((tail8 << 32) | (tail8 >> 32));
+
+	k.w0 = dir_mix64(key0 ^ hl);
+	k.w0 = dir_mix64(k.w0 ^ h ^ t);
+	k.w1 = dir_mix64(key1 ^ hl ^ h);
+	k.w1 = dir_mix64(k.w1 ^ t ^ k.w0);
+	return k;
+}
+
+/*
+ * The key a pair slot holds: the name's key with the caller mixed in. Zero is not
+ * a caller -- app ids start at zero but the reserved wildcard is TOSYA_APP_SPAN --
+ * so the + 1 keeps the empty slot's zeroed key from ever naming a pair. For one
+ * name, distinct callers give distinct w1 (an odd multiplier) and distinct w0 (the
+ * splitmix64 chain is a bijection), so a probe never has to compare the caller.
+ */
+static inline struct dir_key dir_pair_key(const struct dir_key *name, u32 app)
+{
+	const u64 a = (u64)app + 1u;
+	struct dir_key k;
+
+	k.w0 = name->w0 ^ dir_mix64(a ^ name->w1);
+	k.w1 = name->w1 ^ (a * 0x9e3779b97f4a7c15ull) ^ (name->w0 >> 17);
+	return k;
+}
+
+/*
  * The mask bytes for one name, made at publication and then stored in the
  * entry. Four 64-bit mixing rounds per eight bytes: one round per word of the
  * 128-bit token, started from the name's own hash and block index. Every output
@@ -387,27 +441,6 @@ static inline u64 dir_tail8(const u8 *name, u32 len)
 }
 
 /*
- * The four values a query compares, with hash and len packed into one word so a
- * probe loads one fixed-size key instead of reaching through the set for len.
- * Nothing is hashed together: hash, len, head8 and tail8 are all still compared
- * exactly, which is what keeps the key 192 bits wide.
- */
-static inline u64 dir_key_make(u32 hash, u32 len)
-{
-	return ((u64)len << 32) | hash;
-}
-
-static inline u32 dir_key_hash(const struct dir_key *key)
-{
-	return (u32)key->hash_len;
-}
-
-static inline u32 dir_key_len(const struct dir_key *key)
-{
-	return (u32)(key->hash_len >> 32);
-}
-
-/*
  * The cold path's mask table: mask_hash -> entry index + 1. It is not the fast
  * probe run (that one is keyed by the original name), so it only has to find a
  * stored mask quickly. Open addressing, with the table sized above the name
@@ -456,37 +489,36 @@ static void dir_index_free(struct dir_index *ix)
 		kvfree_rcu(ix, rcu);
 }
 
-/* The entry this caller hides, probed a fixed number of times like the set probe it replaces. */
+/*
+ * The entry this caller hides, or DIR_HIT_NONE. One key is made from the values
+ * the walk already has; the caller's own pair and the wildcard pair each start at
+ * their direct home slot and walk the fixed run. Every probe compares only the two
+ * 64-bit words of the pair key (and whether the slot is empty), and the hit is a
+ * conditional select, so a hidden name and a name that is not in the set execute
+ * the same instructions.
+ */
 static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 			    u32 len, u64 head8, u64 tail8)
 {
 	const u32 slot_mask = (1u << ix->bits) - 1u;
 	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
 	const u32 who[2] = { own_app, TOSYA_APP_SPAN };
-	const u64 hash_len = dir_key_make(hash, len);
+	const struct dir_key name =
+		dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
 	u32 hit = DIR_HIT_NONE;
 	u32 k, i;
 
 	for (k = 0; k < 2u; k++) {
-		u32 pos = dir_pair_hash(who[k], hash, len) & slot_mask;
+		const struct dir_key key = dir_pair_key(&name, who[k]);
+		u32 pos = (u32)key.w0 & slot_mask;
 
 		for (i = 0; i < DIR_PAIR_PROBES; i++) {
-			const u32 pair = ix->pair[pos];
-			const u32 live = 0u - (u32)(pair != 0u);
-			const u32 at = (DIR_PAIR_ENT(pair) - 1u) & live;
-			const struct dir_key *key = &ix->name_key[at];
-			/*
-			 * Hash, len, head8 and tail8 are compared exactly. The OR
-			 * of the XORs is zero if and only if all of them are
-			 * equal: this is a zero test, not a digest. No bit is
-			 * discarded, so it cannot introduce a collision.
-			 */
-			const u64 diff = (key->hash_len ^ hash_len) |
-					 (key->head8 ^ head8) |
-					 (key->tail8 ^ tail8);
-			const bool same = (pair != 0u) &
-					  (DIR_PAIR_APP(pair) == who[k]) &
-					  (diff == 0u);
+			const struct dir_pair *pair = &ix->pair[pos];
+			const u32 live = 0u - (u32)(pair->ent != 0u);
+			const u32 at = (pair->ent - 1u) & live;
+			const u64 diff = (pair->key.w0 ^ key.w0) |
+					 (pair->key.w1 ^ key.w1);
+			const bool same = (pair->ent != 0u) & (diff == 0u);
 
 			hit = same ? at : hit;
 			pos = (pos + 1u) & slot_mask;
@@ -500,18 +532,19 @@ static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
 			  u64 head8, u64 tail8)
 {
 	const u32 slot_mask = (1u << ix->bits) - 1u;
-	u32 pos = dir_mix64(hash) & slot_mask;
+	const struct dir_key key =
+		dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
+	u32 pos = (u32)key.w0 & slot_mask;
 	u32 i;
 
 	for (i = 0; i <= slot_mask; i++) {
 		const u32 cur = ix->mask_slot[pos];
-		const struct dir_key *key;
+		const struct dir_key *stored;
 
 		if (cur == 0u)
 			return DIR_HIT_NONE;
-		key = &ix->mask_key[cur - 1u];
-		if (key->hash_len == dir_key_make(hash, len) &&
-		    key->head8 == head8 && key->tail8 == tail8)
+		stored = &ix->mask_key[cur - 1u];
+		if (stored->w0 == key.w0 && stored->w1 == key.w1)
 			return cur - 1u;
 		pos = (pos + 1u) & slot_mask;
 	}
@@ -553,15 +586,17 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		const u8 *mask = set->arena + e->mask_off;
 		u32 pos, probe;
 
-		ix->name_key[i].hash_len = dir_key_make(
-			dir_vfs_hash(parent, name, e->len), e->len);
-		ix->name_key[i].head8 = dir_head8(name, e->len);
-		ix->name_key[i].tail8 = dir_tail8(name, e->len);
-		ix->mask_key[i].hash_len = dir_key_make(
-			dir_vfs_hash(parent, mask, e->len), e->len);
-		ix->mask_key[i].head8 = dir_head8(mask, e->len);
-		ix->mask_key[i].tail8 = dir_tail8(mask, e->len);
-		pos = dir_mix64((u32)ix->mask_key[i].hash_len) & slot_mask;
+		ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);
+		ix->name_key[i] = dir_key_make(set->key0, set->key1,
+					       ix->name_hash[i], e->len,
+					       dir_head8(name, e->len),
+					       dir_tail8(name, e->len));
+		ix->mask_hash[i] = dir_vfs_hash(parent, mask, e->len);
+		ix->mask_key[i] = dir_key_make(set->key0, set->key1,
+					       ix->mask_hash[i], e->len,
+					       dir_head8(mask, e->len),
+					       dir_tail8(mask, e->len));
+		pos = (u32)ix->mask_key[i].w0 & slot_mask;
 		for (probe = 0; probe < slots; probe++) {
 			if (ix->mask_slot[pos] == 0u) {
 				ix->mask_slot[pos] = i + 1u;
@@ -574,6 +609,7 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 	}
 	for (i = 0; i < (1u << set->pair_bits); i++) {
 		const u32 pair = set->pair[i];
+		struct dir_key key;
 		u32 app, ent, pos, probe;
 
 		if (pair == 0u)
@@ -582,12 +618,12 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		ent = DIR_PAIR_ENT(pair) - 1u;
 		if (ent >= nent)
 			return false; /* the set disagrees with itself: no index */
-		pos = dir_pair_hash(app, dir_key_hash(&ix->name_key[ent]),
-				    dir_key_len(&ix->name_key[ent])) &
-		      slot_mask;
+		key = dir_pair_key(&ix->name_key[ent], app);
+		pos = (u32)key.w0 & slot_mask;
 		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
-			if (ix->pair[pos] == 0u) {
-				ix->pair[pos] = pair;
+			if (ix->pair[pos].ent == 0u) {
+				ix->pair[pos].key = key;
+				ix->pair[pos].ent = ent + 1u;
 				break;
 			}
 			pos = (pos + 1u) & slot_mask;
@@ -597,22 +633,24 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 	}
 	/*
 	 * Proven against the query, not assumed to agree with it: every slot the table holds is asked for
-	 * from the place a query starts at, with the number a query has (the VFS hash the walk already
-	 * computed), and has to answer inside the one fixed run.
+	 * from the place a query starts at -- the slot's own key, exactly as a query derives it -- and has
+	 * to answer inside the one fixed run.
 	 */
 	for (i = 0; i < slots; i++) {
-		const u32 pair = ix->pair[i];
-		u32 ent, pos, probe;
+		const struct dir_pair *pair = &ix->pair[i];
+		u32 pos, probe;
 
-		if (pair == 0u)
+		if (pair->ent == 0u)
 			continue;
-		ent = DIR_PAIR_ENT(pair) - 1u;
-		pos = dir_pair_hash(DIR_PAIR_APP(pair),
-				    dir_key_hash(&ix->name_key[ent]),
-				    dir_key_len(&ix->name_key[ent])) &
-		      slot_mask;
+		if (pair->ent > nent)
+			return false;
+		pos = (u32)pair->key.w0 & slot_mask;
 		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
-			if (ix->pair[pos] == pair)
+			const struct dir_pair *cur = &ix->pair[pos];
+
+			if (cur->ent == pair->ent &&
+			    cur->key.w0 == pair->key.w0 &&
+			    cur->key.w1 == pair->key.w1)
 				break;
 			pos = (pos + 1u) & slot_mask;
 		}
@@ -625,11 +663,11 @@ static bool dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 /*
  * Build one parent's index of @set. Everything here runs at publication, never in a query.
  *
- * Sized from the pairs and filled to at most a quarter, so a pair sits a probe or two from where a query
- * starts and the sixteen-probe run a query always makes is a bound that holds for every pair. A table
- * that cannot be built -- a pair outside that run, or an allocation that fails -- leaves the parent with
- * no index: every name is answered by the filesystem there, which is the only alternative to answering
- * for all of them, and it is what makes the publication fail open instead of half open.
+ * Sized from the pairs and filled to at most a quarter, so a pair's direct home slot is usually the one
+ * that answers and the short run a query always makes is a bound that holds for every pair. A table that
+ * cannot be built -- a pair outside that run, or an allocation that fails -- leaves the parent with no
+ * index: every name is answered by the filesystem there, which is the only alternative to answering for
+ * all of them, and it is what makes the publication fail open instead of half open.
  */
 static struct dir_index *dir_index_build(const struct dir_names *set,
 					 const struct dentry *parent)
@@ -641,9 +679,11 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 				 DIR_PAIR_PROBES * 2u;
 	const u32 entries = nent != 0u ? nent : 1u;
 	const size_t keys = (size_t)entries * sizeof(struct dir_key);
+	const size_t hashes = (size_t)entries * sizeof(u32);
 	u32 bits;
 
-	for (bits = 4; bits < 20 && (1u << bits) < need; bits++)
+	/* next_pow2(max(npairs * 4, 2 * DIR_PAIR_PROBES)); 8 slots is the floor. */
+	for (bits = 3; bits < 20 && (1u << bits) < need; bits++)
 		;
 	for (; bits <= 20; bits++) {
 		const u32 slots = 1u << bits;
@@ -652,28 +692,37 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		size_t total;
 
 		/*
-		 * One allocation: the header, then the two tables and the two
-		 * key arrays a reader reaches through it.  Each key holds the
-		 * hash, the length and both fixed-width edges, so the probe
-		 * does not reach into the set for the length.
+		 * One allocation: the header, the pair table, the cold
+		 * path's mask table, the two key arrays and the two raw hash
+		 * arrays a reader reaches through it. A pair slot is the
+		 * 128-bit key itself, so a probe compares two words and never
+		 * reaches into the set.
 		 */
 		total = sizeof(*ix) + 8u;
-		total += (size_t)slots * sizeof(u32) + 8u;
+		total += (size_t)slots * sizeof(struct dir_pair) + 8u;
 		total += (size_t)slots * sizeof(u32) + 8u;
 		total += keys + 8u;
 		total += keys + 8u;
+		total += hashes + 8u;
+		total += hashes + 8u;
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL)
 			return NULL;
 		p = DIR_ALIGN((u8 *)ix + sizeof(*ix));
-		ix->pair = (u32 *)p;
-		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
+		ix->pair = (struct dir_pair *)p;
+		p = DIR_ALIGN(p + (size_t)slots * sizeof(struct dir_pair));
 		ix->mask_slot = (u32 *)p;
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
 		ix->name_key = (struct dir_key *)p;
 		p = DIR_ALIGN(p + keys);
 		ix->mask_key = (struct dir_key *)p;
+		p = DIR_ALIGN(p + keys);
+		ix->name_hash = (u32 *)p;
+		p = DIR_ALIGN(p + hashes);
+		ix->mask_hash = (u32 *)p;
 		ix->set = set;
+		ix->key0 = set->key0;
+		ix->key1 = set->key1;
 		ix->nent = nent;
 		ix->bits = bits;
 		if (dir_index_fill(ix, set, parent))
@@ -716,23 +765,10 @@ static u32 dir_pair_hash(u32 app, u64 hash, u32 len)
 }
 
 /*
- * The entry this caller hides (name, len), or DIR_HIT_NONE. Every call reads
- * both DIR_PAIR_PROBES-slot runs in full and never stops at the first empty
- * slot or the first match: the caller's own pair and the wildcard pair are both
- * probed the same number of times, so a hidden name and a name that is not in
- * the set cost the same probes.
- *
- * The per-slot work is branchless: an empty slot is read as entry 0 (a valid
- * allocation in every table, stand-in included), the byte comparison folds all
- * bytes into one difference, and the hit index is carried in a conditional
- * select, never a branch. The arena always has a TOSYA_NAME_MAX tail, so a
- * comparison may read the caller's length even when the entry is shorter.
- */
-/*
  * One fixed probe of the published set: the only table read the fast walk does.
  * Both paths run it the same number of times, with the same number of slot
- * reads and byte comparisons. It reports the hit, the entry's stored mask bytes
- * and the entry's precomputed hash(M); the hook turns those into two csel
+ * reads and 128-bit key comparisons. It reports the hit, the entry's stored
+ * mask bytes and the parent's hash(M); the hook turns those into two csel
  * choices, and the length is never touched.
  *
  * The mask pointer is into the published set. Replaced sets are retained, not
@@ -768,7 +804,7 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 	hit = (u32)(idx != DIR_HIT_NONE);
 	if (hit) {
 		*mask_bytes = ix->set->arena + ix->set->ent[idx].mask_off;
-		*mask_hash = dir_key_hash(&ix->mask_key[idx]);
+		*mask_hash = ix->mask_hash[idx];
 	}
 	rcu_read_unlock();
 #ifdef TOSYA_DIR_TEST
@@ -961,8 +997,10 @@ static struct dir_names *dir_names_alloc(u32 pair_bits, u32 mask_bits)
 /*
  * Lay the staged records out: one entry per distinct name, one pair-table slot
  * per (caller, name), duplicate pairs included once, and the hash of the mask
- * each name will build. False means a pair did not fit inside DIR_PAIR_PROBES
- * slots, the one reason to build again with a larger table.
+ * each name will build. This table is read only at publication, to enumerate the
+ * pairs, so it may fill a slot by probing until it finds one; the fixed probe
+ * budget belongs to the per-parent index, not here. False means an insertion the
+ * table cannot undo failed, and the set is refused rather than published short.
  */
 static bool dir_names_fill(struct dir_names *s)
 {
@@ -980,6 +1018,8 @@ static bool dir_names_fill(struct dir_names *s)
 	if (seen == NULL)
 		return false;
 	tosya_token_get(key);
+	s->key0 = ((u64)key[0] << 32) | key[1];
+	s->key1 = ((u64)key[2] << 32) | key[3];
 
 	for (i = 0; i < n; i++) {
 		const struct dir_stage *st = &g_dir_stage[i];
@@ -1028,7 +1068,7 @@ static bool dir_names_fill(struct dir_names *s)
 			seen[pos] = e;
 		}
 		pos = dir_pair_hash(st->app, st->hash, st->len) & pair_mask;
-		for (probe = 0; probe < DIR_PAIR_PROBES; probe++) {
+		for (probe = 0; probe <= pair_mask; probe++) {
 			const u32 cur = s->pair[pos];
 			const u32 pair = DIR_PAIR_MAKE(st->app, e);
 
@@ -1040,7 +1080,7 @@ static bool dir_names_fill(struct dir_names *s)
 				break;
 			pos = (pos + 1u) & pair_mask;
 		}
-		if (probe == DIR_PAIR_PROBES) {
+		if (probe > pair_mask) {
 			kvfree(seen);
 			return false;
 		}
