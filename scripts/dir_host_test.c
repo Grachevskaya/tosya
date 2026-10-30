@@ -765,7 +765,7 @@ static void check_hash_from_parent_index(void)
 /*
  * The index a parent publishes answers a hit and a miss with the same work: no
  * name is hashed, the first and last eight bytes are read a fixed number of
- * times, and dir_index_hidden() always reads both DIR_PAIR_PROBES runs
+ * times, and dir_index_hidden() reads exactly the one slot its key selects
  * (build/dir_work_runs/<scenario>-cold/block.gcov counts those reads per line).
  * An empty set still publishes an index, and a stored mask is found by hash(M)
  * under its own parent and nowhere else.

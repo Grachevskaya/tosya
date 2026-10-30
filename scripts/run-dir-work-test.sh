@@ -8,7 +8,7 @@
 # __lookup_slow -> d_alloc_parallel -> i_op->lookup), as android14-6.1 has them.
 #
 # The same file is built twice more: plain, to show the counters are not a sanitizer
-# artifact, and with --coverage, because "how many pair slots did dir_index_hidden()
+# artifact, and with --coverage, because "how many table slots did dir_index_hidden()
 # read" is a per-line question and gcov answers it for the lifted source itself.
 #
 # Usage: scripts/run-dir-work-test.sh [--quick]
@@ -106,7 +106,7 @@ done
 # ---- does the miss scan grow with the set? ---------------------------------
 echo
 echo "== a bigger set: candidates walked for one name (gcov, first walk) =="
-echo "npad,scenario,hidden_calls,pair_runs,pair_reads,name_hash_reads,pair_visits,walk_last_calls"
+echo "npad,scenario,hidden_calls,wild_branch,slot_reads,key_compares,hit_selects,walk_last_calls"
 for n in 0 1 7 63 255; do
   for sc in absent hidden-own-2 caller-miss; do
     d="$runs/scale-$sc-$n"

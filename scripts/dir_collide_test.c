@@ -1271,9 +1271,9 @@ static void scenario_pair_capacity(void)
 	CHECK(hidden == ncalls,
 	      "every caller that hides the name has it hidden (this is the claim)");
 	CHECK(g_dir_guard[0]->idx != NULL, "the index exists");
-	CHECK((1u << g_dir_guard[0]->idx->bits) >=
-		      4u * g_dir_names_count_for_test(),
-	      "the pair table is filled to at most a quarter");
+	CHECK((u64)g_dir_names_count_for_test() * 5u <=
+		      (u64)(1u << g_dir_guard[0]->idx->bits) * 3u,
+	      "the perfect table is filled to at most three fifths");
 }
 
 /*
@@ -1327,8 +1327,8 @@ static void scenario_capacity_pairs(void)
 		       stray);
 		CHECK(hidden == names * callers, "every pair is hidden");
 		CHECK(visible == 0, "no pair was dropped");
-		CHECK(slots >= 4u * names * callers,
-		      "the pair table is filled to at most a quarter");
+		CHECK((u64)(names * callers) * 5u <= (u64)slots * 3u,
+		      "the perfect table is filled to at most three fifths");
 		CHECK(stray == 0, "a caller no pair names still sees the name");
 	}
 	/* The wildcard pair still hides its name from every caller. */
@@ -1402,8 +1402,8 @@ static void scenario_pair_reach(void)
 {
 	/*
 	 * The builder sizes the index from the pairs and proves every published pair
-	 * is reachable inside the query's fixed DIR_PAIR_PROBES run: every pair is
-	 * asked for here from where a query starts, for several shapes.
+	 * is at the one slot the query computes: every pair is asked for here from
+	 * where a query starts, for several shapes.
 	 */
 	static const char *const names[] = {
 		"com.hidden.one", "uid_10350", "uid_10124",
@@ -1431,7 +1431,7 @@ static void scenario_pair_reach(void)
 		ix = g_dir_guard[0]->idx;
 		for (i = 0; i < (1u << g_dir_names->pair_bits); i++) {
 			const u32 pair = g_dir_names->pair[i];
-			u32 app, ent, pos, probe;
+			u32 app, ent;
 			int found = 0;
 
 			if (pair == 0u)
@@ -1442,31 +1442,23 @@ static void scenario_pair_reach(void)
 			{
 				const struct dir_key key =
 					dir_pair_key(&ix->name_key[ent], app);
+				const u32 b = dir_index_bucket(ix, &key);
+				const u32 pos =
+					dir_index_pos(ix, &key, ix->disp[b]);
+				const struct dir_slot *at = &ix->slot[pos];
 
-				pos = (u32)key.w0 & ((1u << ix->bits) - 1u);
-				for (probe = 0; probe < DIR_PAIR_PROBES;
-				     probe++) {
-					const struct dir_pair *at =
-						&ix->pair[pos];
-
-					if (at->ent == ent + 1u &&
-					    at->key.w0 == key.w0 &&
-					    at->key.w1 == key.w1) {
-						found = 1;
-						break;
-					}
-					pos = (pos + 1u) &
-					      ((1u << ix->bits) - 1u);
-				}
+				found = at->ent == ent + 1u &&
+					at->key.w0 == key.w0 &&
+					at->key.w1 == key.w1;
 			}
 			if (!found)
 				missing++;
 		}
-		printf("csv,reach,callers=%u,names=%u,pairs=%u,index_bits=%u,index_slots=%u,unreachable=%u,probes=%u\n",
-		       ncalls, nnames, pairs, ix->bits, 1u << ix->bits, missing,
-		       DIR_PAIR_PROBES);
+		printf("csv,reach,callers=%u,names=%u,pairs=%u,index_bits=%u,index_slots=%u,unreachable=%u,slots_per_pair=1\n",
+		       ncalls, nnames, pairs, ix->bits, 1u << ix->bits,
+		       missing);
 		CHECK(missing == 0,
-		      "every published pair is reachable in the fixed run");
+		      "every published pair is at the one slot a query computes");
 	}
 }
 
@@ -1593,7 +1585,7 @@ static void scenario_boundaries(void)
 	/*
 	 * Every length 1..255, including the 8/16/17 boundaries where head8 and
 	 * tail8 stop being the same word or start to overlap: each is staged as a
-	 * hidden name and found by the fixed probe run.
+	 * hidden name and found by the one perfect-table lookup.
 	 */
 	{
 		u8 nm[TOSYA_NAME_MAX + 1];
@@ -1702,8 +1694,11 @@ static void scenario_alloc_fail(void)
 	 * of publishing a table that lost a pair.
 	 */
 	stage(123, "com.hidden.one");
-	g_alloc_left =
-		3; /* set, seen table, parent 0's index, then parent 1 fails */
+	/*
+	 * set, seen table, parent 0's index, its six publish-time scratch
+	 * allocations, then parent 1's index fails.
+	 */
+	g_alloc_left = 9;
 	{
 		int rc = apply();
 
@@ -1804,17 +1799,16 @@ static void *late_reader(void *arg)
 	while (!atomic_load(&g_go))
 		;
 	/*
-	 * Exactly what dir_index_hidden() reads, one instruction later: the pair table,
-	 * the mask table, both hash arrays and the four edge arrays.  The writer has
+	 * Exactly what dir_index_hidden() reads, one instruction later: the slot array,
+	 * the displacement array, the name keys, the mask pointers and both hash arrays.  The writer has
 	 * published a new set and released this index while this read side was open;
 	 * only the grace period keeps the memory here, and ASan is what says whether it
 	 * did.
 	 */
-	v = (u32)ix->pair[0].key.w0 ^ (u32)ix->pair[0].key.w1 ^
-	    ix->pair[0].ent ^ ix->mask_slot[0] ^ (u32)ix->name_key[0].w0 ^
-	    (u32)ix->name_key[0].w1 ^ (u32)ix->mask_key[0].w0 ^
-	    (u32)ix->mask_key[0].w1 ^ ix->name_hash[0] ^ ix->mask_hash[0] ^
-	    ix->nent;
+	v = (u32)ix->slot[0].key.w0 ^ (u32)ix->slot[0].key.w1 ^
+	    ix->slot[0].ent ^ ix->disp[0] ^ (u32)ix->name_key[0].w0 ^
+	    (u32)ix->name_key[0].w1 ^ (u32)(uintptr_t)ix->mask_ptr[0] ^
+	    ix->name_hash[0] ^ ix->mask_hash[0] ^ ix->nent;
 	atomic_store(&g_runs_during_read, atomic_load(&g_rcu_runs));
 	rcu_read_unlock();
 	printf("csv,rcu,reader_read=%u\n", (unsigned)v);
@@ -1882,6 +1876,74 @@ static void scenario_flood(void)
 	}
 	printf("csv,flood,found=%u,missed=%u\n", found, missed);
 	CHECK(missed == 0, "every staged name is hidden");
+}
+
+/*
+ * The perfect table's claim, for the four shapes that made the old probe budget
+ * fail: every published pair has a slot of its own, so every pair is answered by
+ * exactly one slot read.  hits == pairs is the assertion; probe_reads == pairs is
+ * the evidence that no query read a second slot.
+ */
+static void scenario_perfect(void)
+{
+	static const u32 shapes[][2] = {
+		{ 1u, 200u }, { 5u, 200u }, { 1000u, 3u }, { 8192u, 1u }
+	};
+	u32 s, i, j;
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	for (s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+		const u32 names = shapes[s][0];
+		const u32 callers = shapes[s][1];
+		const u64 pairs = (u64)names * callers;
+		u64 hit = 0, reads, fast_reads;
+		char name[32];
+		const struct dir_index *ix;
+
+		dir_stage_reset();
+		for (i = 0; i < names; i++)
+			for (j = 0; j < callers; j++) {
+				snprintf(name, sizeof(name), "com.perfect.%04u",
+					 i);
+				CHECK(dir_stage_add(j, (const u8 *)name,
+						    (u32)strlen(name)) == 0,
+				      "a perfect-shape pair is staged");
+			}
+		CHECK(apply() == 0, "the perfect-shape set applied");
+		ix = g_dir_guard[0]->idx;
+		CHECK(ix != NULL, "the perfect-shape index exists");
+		g_dir_test_probe_reads = 0;
+		g_dir_test_fast_reads = 0;
+		for (i = 0; i < names; i++)
+			for (j = 0; j < callers; j++) {
+				snprintf(name, sizeof(name), "com.perfect.%04u",
+					 i);
+				hit += walk(name, j, 0).hit;
+			}
+		reads = g_dir_test_probe_reads;
+		fast_reads = g_dir_test_fast_reads;
+		printf("csv,perfect,names=%u,callers=%u,pairs=%llu,hits=%llu,"
+		       "fast_slot_reads=%llu,slot_reads_per_query=%.3f,"
+		       "walk_slot_reads=%llu,"
+		       "slots=%u,buckets=%u,load=%.3f,index_bytes=%u,nent=%u\n",
+		       names, callers, (unsigned long long)pairs,
+		       (unsigned long long)hit, (unsigned long long)fast_reads,
+		       (double)fast_reads / (double)pairs,
+		       (unsigned long long)reads, 1u << ix->bits,
+		       1u << ix->bucket_bits,
+		       (double)pairs / (double)(1u << ix->bits), ix->bytes,
+		       ix->nent);
+		CHECK(hit == pairs, "every pair in the shape is hidden");
+		CHECK(fast_reads == pairs,
+		      "every hidden query read exactly one slot (no probe loop)");
+		CHECK(reads == pairs * 2u,
+		      "each walk is one query slot plus one cold mask slot");
+		CHECK((u64)pairs * 5u <= (u64)(1u << ix->bits) * 3u,
+		      "the table is at most 0.6 full");
+	}
+	dir_stage_reset();
+	CHECK(apply() == 0, "the empty set is applied again");
 }
 
 static void scenario_salt_per_parent(void)
@@ -2078,6 +2140,7 @@ static const struct {
 	{ "lifecycle", scenario_lifecycle },
 	{ "rcu-republish", scenario_rcu_republish },
 	{ "flood", scenario_flood },
+	{ "perfect", scenario_perfect },
 	{ "salt-per-parent", scenario_salt_per_parent },
 	{ "uid-names", scenario_uid_names },
 	{ "rename-unlink", scenario_rename_unlink },

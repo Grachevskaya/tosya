@@ -10,6 +10,8 @@
 # the old same-hash/same-len construction must stay visible, a candidate that keeps
 # len/head8/tail8 and changes only the middle must stay visible, the four values
 # are checked one at a time, and every real hidden name at len 1..255 still hides.
+# The perfect scenario is the acceptance run for the table: four shapes up to 8192
+# pairs, every pair hidden, and exactly one slot read per hidden query.
 #
 # Usage: scripts/run-dir-collide.sh [--quick] [--threads N]
 #   --quick skips the 2^32 collision search and the RCU/lifetime scenarios.

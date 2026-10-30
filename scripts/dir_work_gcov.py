@@ -4,9 +4,9 @@
 scripts/dir_work_test.c is built with --coverage and its counters are reset after the
 name set is installed, so a .gcov file describes the lookups and nothing else. What
 this prints is the handful of lines that answer "how much work": the hash loop,
-the two runs dir_index_hidden() makes (the caller's own pairs, then the wildcard
-pairs) and the fixed number of slots it reads in each, the guard scan, the walk
-preparation, the per-parent index build and the cold-path mask table, each as the
+dir_index_hidden()'s one direct lookup (and the one extra wildcard lookup a
+caller-0 set asks for), its slot read and compare, the guard scan, the walk
+preparation, the per-parent index build and the cold-path mask lookup, each as the
 number of times that line ran.
 
 Usage: dir_work_gcov.py BLOCK.gcov [--subtract EARLIER.gcov]
@@ -24,10 +24,10 @@ WANTED = (
     ("hash_calls", "u64 h = 0xcbf29ce484222325ull;", 1),
     ("hash_iters", "while (len--)", 1),
     ("hidden_calls", "static u32 dir_index_hidden(", 1),
-    ("pair_runs", "for (k = 0; k < 2u; k++) {", 1),
-    ("pair_reads", "const struct dir_pair *pair = &ix->pair[pos];", 1),
-    ("name_hash_reads", "const bool same = (pair->ent != 0u) &", 1),
-    ("pair_visits", "hit = same ? at : hit;", 1),
+    ("wild_branch", "if (ix->has_wild != 0u &&", 1),
+    ("slot_reads", "const struct dir_slot *slot = &ix->slot[pos];", 1),
+    ("key_compares", "const u32 same = (u32)(diff == 0u);", 1),
+    ("hit_selects", "return (slot->ent - 1u) | (0u - (same ^ 1u));", 1),
     ("guard_visits",
      "if (g != NULL && g->inode == dir && dir->i_op == &g->iop)", 1),
     ("walk_last_calls",

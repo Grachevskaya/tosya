@@ -6,9 +6,9 @@
 #
 # tosya_lookup_fast_hook() is the entry the VFS branches into on every component walk.
 # tosya_dir_walk_last() is everything it does before calling the function it displaced, and the
-# probe loop (DIR_PAIR_PROBES iterations, two runs) is inlined into it. Whatever is not in their
-# callee set cannot run in a query; the second half shows where the allocation, the hashing and
-# the string compare the design forbids actually are.
+# perfect-table lookup (one displacement read and one slot read) is inlined into it. Whatever is
+# not in their callee set cannot run in a query; the second half shows where the allocation, the
+# hashing and the string compare the design forbids actually are.
 set -eu
 cd "$(dirname "$0")/.."
 ko=${1:-build/ko/android14-6.1_arm64_tosya.ko}
@@ -34,8 +34,8 @@ for fn in tosya_lookup_fast_hook tosya_dir_walk_last; do
   if printf '%s' "$calls" | grep -qE "$forbidden"; then
     printf '%-24s ^^ FORBIDDEN IN A QUERY\n' ""
   fi
-  printf '%s\n' "$body" | grep -E 'mov[[:space:]]+w[0-9]+, #0x4' |
-    sed 's/^[[:space:]]*/   DIR_PAIR_PROBES bound: /'
+  printf '%s\n' "$body" | grep -E 'mul[[:space:]]+x[0-9]+' |
+    sed 's/^[[:space:]]*/   query multiply: /'
 done
 
 echo
@@ -51,6 +51,6 @@ printf '%s\n' "$dis" | awk -v sym="$sym" '
 
 echo
 echo "== what a warm query reads (gcov, scripts/run-dir-work-test.sh --quick)"
-echo "   two runs of DIR_PAIR_PROBES slots: 8 pair reads, 8 128-bit comparisons, 8 hit"
-echo "   selects, 0 calls to dir_hash (0 iterations of the FNV loop), 0 allocator or"
+echo "   one direct lookup: 1 displacement read, 1 slot read, 2 64-bit compares, 0"
+echo "   calls to dir_hash (0 iterations of the FNV loop), 0 allocator or"
 echo "   full_name_hash or memcmp calls, and no entry to the cold path."
