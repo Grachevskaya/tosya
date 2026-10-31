@@ -1520,6 +1520,25 @@ static u32 dir_guard_count(void)
 
 static DEFINE_MUTEX(g_dir_refresh_lock);
 
+/*
+ * An app id sits above the system range and below the isolated ones. A directory owned by an app, writable by
+ * anyone, or writable through a group an app can join can be written by the app whose name it would hide.
+ */
+static bool dir_writable_by_app(const struct inode *inode)
+{
+	const u32 uid = inode->i_uid.val;
+	const u32 gid = inode->i_gid.val;
+	const umode_t mode = inode->i_mode;
+
+	if ((mode & S_IWOTH) != 0)
+		return true;
+	if (uid >= 10000u && uid < 90000u)
+		return true;
+	if ((mode & S_IWGRP) != 0 && gid >= 10000u && gid < 90000u)
+		return true;
+	return false;
+}
+
 static int dir_register_path(const char *path)
 {
 	struct inode *inode;
@@ -1540,7 +1559,7 @@ static int dir_register_path(const char *path)
 	 * protects is root-owned and closed to writing by anyone else; one that is not is refused instead, since
 	 * hiding less is better than answering questions.
 	 */
-	if ((inode->i_mode & S_IWOTH) != 0 || inode->i_uid.val != 0) {
+	if (dir_writable_by_app(inode)) {
 		path_put(&p);
 		return -EPERM;
 	}
