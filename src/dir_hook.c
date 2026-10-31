@@ -287,22 +287,6 @@ static u32 g_dir_stage_n, g_dir_stage_cap;
 static u8 *g_dir_stage_names;
 static u32 g_dir_stage_names_n, g_dir_stage_names_cap;
 
-#ifdef TOSYA_DIR_TEST
-/*
- * What one walk did, for the host tests. The counters are bumped by the same
- * code the kernel runs, so a test can compare the hidden path and the ordinary
- * path instead of assuming they match from the source.
- */
-static u32 g_dir_test_hash_calls;
-static u32 g_dir_test_hash_iters;
-static u64 g_dir_test_probe_reads; /* slot reads, one per direct lookup */
-static u64 g_dir_test_fast_reads; /* slot reads made by dir_index_hidden() */
-static u32 g_dir_test_walk_hits;
-static u32 g_dir_test_key_makes; /* queries that reached dir_key_make() */
-static u32 g_dir_test_slot_answers; /* mask queries the direct map answered */
-static u32 g_dir_test_slot_falls; /* mask queries that asked the perfect table */
-#endif
-
 /*
  * The name's hash for our own tables: it selects a name bucket and, mixed with
  * the caller, a pair slot. Every match is still decided by the bytes.
@@ -311,10 +295,6 @@ static u64 dir_hash(const u8 *name, u32 len)
 {
 	u64 h = 0xcbf29ce484222325ull;
 
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_hash_calls++;
-	g_dir_test_hash_iters += len;
-#endif
 	while (len--) {
 		h ^= *name++;
 		h *= 0x100000001b3ull;
@@ -325,16 +305,12 @@ static u64 dir_hash(const u8 *name, u32 len)
 // The caller's app id, the way policy_query() reads it: the birth tag, not the uid.
 static u32 dir_caller_app(void)
 {
-#ifdef TOSYA_DIR_TEST
-	return g_dir_test_app;
-#else
 	const u32 tag = tosya_tag_app();
 	const u32 app = tag - 1u;
 
 	if (tag == 0)
 		return POLICY_ID_NONE;
 	return app < TOSYA_APP_SPAN ? app : POLICY_ID_NONE;
-#endif
 }
 
 // The caller a record names: 0 is every caller, anything else an app uid.
@@ -591,9 +567,6 @@ static inline u32 dir_index_lookup(const struct dir_index *ix,
 	const u64 diff = (slot->key.w0 ^ key->w0) | (slot->key.w1 ^ key->w1);
 	const u32 same = (u32)(diff == 0u);
 
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_probe_reads++;
-#endif
 	/*
 	 * An empty slot has ent == 0, so (ent - 1) is DIR_HIT_NONE whether its
 	 * zeroed key matches or not: no separate empty test is needed.
@@ -627,9 +600,6 @@ static inline bool dir_index_caller(const struct dir_index *ix, u32 app)
 static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 			    u32 len, u64 head8, u64 tail8)
 {
-#ifdef TOSYA_DIR_TEST
-	const u64 before = g_dir_test_probe_reads;
-#endif
 	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
 	struct dir_key name, key;
 	u32 hit;
@@ -637,9 +607,6 @@ static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 	/* One compare, one load, one test, one branch: a caller the set does not name. */
 	if (!dir_index_caller(ix, own_app))
 		return DIR_HIT_NONE;
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_key_makes++;
-#endif
 	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
 	key = dir_pair_key(&name, own_app);
 	hit = dir_index_lookup(ix, &key);
@@ -651,9 +618,6 @@ static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 
 		hit = (hit & ~use) | (w & use);
 	}
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_fast_reads += g_dir_test_probe_reads - before;
-#endif
 	return hit;
 }
 
@@ -688,9 +652,6 @@ static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
 	    dir_head8(ix->mask_ptr[e], len) != head8 ||
 	    dir_tail8(ix->mask_ptr[e], len) != tail8)
 		return DIR_MASK_SLOT_MISS;
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_slot_answers++;
-#endif
 	return e;
 }
 
@@ -719,9 +680,6 @@ static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
 
 	if (e != DIR_MASK_SLOT_MISS)
 		return e;
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_slot_falls++;
-#endif
 	return dir_index_mask_perfect(ix, hash, len, head8, tail8);
 }
 
@@ -1172,9 +1130,6 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 		*mask_hash = ix->mask_hash[idx];
 	}
 	rcu_read_unlock();
-#ifdef TOSYA_DIR_TEST
-	g_dir_test_walk_hits += hit;
-#endif
 	return hit != 0u;
 }
 

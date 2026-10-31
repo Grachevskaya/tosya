@@ -95,8 +95,6 @@ struct work {
 	/* the walk preparation (lookup_fast's hook) */
 	unsigned long walk_calls;
 	unsigned long walk_hits;
-	unsigned long hash_calls;
-	unsigned long hash_iters;
 	unsigned long fast_probe; /* dcache lookups made by the fast path */
 	unsigned long fast_cached; /* a dentry answered it */
 	/* the cold path (the replaced ->lookup) */
@@ -219,12 +217,20 @@ static int g_warned;
 		g_warned++;    \
 	} while (0)
 
-static u32 g_dir_test_app;
+/*
+ * The caller's birth tag, which is what dir_caller_app() reads: an app id plus
+ * one, or 0 for a caller that has no tag at all.
+ */
+static u32 g_test_app;
+static u32 tosya_tag_app(void)
+{
+	return g_test_app;
+}
+
 static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
 				     0x44444444u };
 void tosya_token_get(u32 out[4]);
 
-#define TOSYA_DIR_TEST 1
 static void d_add(struct dentry *dentry, struct inode *inode)
 {
 	g_w.negative_add++;
@@ -468,13 +474,9 @@ static int walk(const char *name)
 
 	/* lookup_fast(): one preparation, then the dcache probe */
 	g_w.walk_calls++;
-	g_w.hash_calls = g_dir_test_hash_calls;
-	g_w.hash_iters = g_dir_test_hash_iters;
 	hit = tosya_dir_walk_last(&g_pdent[PARENT], &last, &mask_bytes,
 				  &mask_hash);
 	g_w.walk_hits += hit;
-	g_w.hash_calls = g_dir_test_hash_calls - g_w.hash_calls;
-	g_w.hash_iters = g_dir_test_hash_iters - g_w.hash_iters;
 	last.name = hit ? mask_bytes : last.name;
 	last.hash = hit ? mask_hash : last.hash;
 	g_w.fast_probe++;
@@ -549,11 +551,10 @@ static void stage_set(u32 npad)
 }
 
 static const char *const g_cols[] = {
-	"walk_calls",	"walk_hits",   "hash_calls", "hash_iters",
-	"fast_probe",	"fast_cached", "slow",	     "orig_lookup",
-	"negative_add", "alloc",       "free",	     "lock_read",
-	"unlock_read",	"lock_write",  "mutex_lock", "rcu_lock",
-	"rcu_unlock",	"arena_bytes",
+	"walk_calls", "walk_hits",   "fast_probe",   "fast_cached",
+	"slow",	      "orig_lookup", "negative_add", "alloc",
+	"free",	      "lock_read",   "unlock_read",  "lock_write",
+	"mutex_lock", "rcu_lock",    "rcu_unlock",   "arena_bytes",
 };
 
 static void print_header(void)
@@ -570,7 +571,6 @@ static void print_line(const char *id, const char *phase, int rc)
 {
 	const unsigned long v[] = {
 		g_w.walk_calls,	  g_w.walk_hits,
-		g_w.hash_calls,	  g_w.hash_iters,
 		g_w.fast_probe,	  g_w.fast_cached,
 		g_w.slow,	  g_w.orig_lookup,
 		g_w.negative_add, g_w.alloc,
@@ -625,29 +625,27 @@ int main(int argc, char **argv)
 	       dir_name_count(), dir_guard_count(), g_w.alloc);
 
 	if (sc->caller == POLICY_ID_NONE)
-		g_dir_test_app = POLICY_ID_NONE;
+		g_test_app = 0;
 	else {
 		u32 app = 0;
 
 		CHECK(dir_caller_app_of(sc->caller, &app) == 0,
 		      "the case names an app");
-		g_dir_test_app = app;
+		g_test_app = app + 1u;
 	}
 	g_fs_has_child = sc->fs_has;
 
 	const int want = (sc->hidden || !sc->fs_has) ? -ENOENT : 0;
 
 	/* the first walk of the name: nothing for it in the cache */
-	g_dir_test_hash_calls = 0;
-	g_dir_test_hash_iters = 0;
 	w_reset();
 	rc = walk(sc->child);
 	print_line(sc->id, "cold", rc);
 	CHECK(rc == want, "the first walk answers what the case expects");
 	CHECK(g_cache_n >= 1, "the walk left a dentry behind");
 	CHECK(g_w.walk_calls == 1u, "one preparation");
-	CHECK(g_w.hash_calls == 0u && g_w.hash_iters == 0u,
-	      "the preparation hashes no name on either path");
+	/* That the preparation hashes no name is a per-line count of the lifted
+	 * block (scripts/dir_work_gcov.py), not a counter this shim can keep. */
 	if (sc->hidden) {
 		CHECK(g_w.walk_hits == 1u,
 		      "the preparation substituted a hidden name");
@@ -667,8 +665,6 @@ int main(int argc, char **argv)
 
 	if (strcmp(mode, "both") == 0) {
 		/* the second walk: the dentry the first one left answers it */
-		g_dir_test_hash_calls = 0;
-		g_dir_test_hash_iters = 0;
 		w_reset();
 		rc = walk(sc->child);
 		print_line(sc->id, "warm", rc);

@@ -266,12 +266,19 @@ static int g_warned;
 		g_warned++;    \
 	} while (0)
 
-static u32 g_dir_test_app;
+/*
+ * The caller's birth tag, which is what dir_caller_app() reads: an app id plus
+ * one, or 0 for a caller that has no tag at all.
+ */
+static u32 g_test_app;
+static u32 tosya_tag_app(void)
+{
+	return g_test_app;
+}
+
 static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
 				     0x44444444u };
 void tosya_token_get(u32 out[4]);
-
-#define TOSYA_DIR_TEST 1
 
 static int g_d_add_calls;
 static u32 g_d_add_hash;
@@ -602,7 +609,7 @@ static struct walkres walk_at(int parent, const u8 *name, u32 len, u32 app,
 	last.name = local;
 	last.len = len;
 	last.hash = kernel_full_name_hash(&g_pdent[parent], name, len);
-	g_dir_test_app = app;
+	g_test_app = app + 1u;
 	g_orig_calls = 0;
 	g_d_add_calls = 0;
 
@@ -666,7 +673,7 @@ static void reset_all(void)
 	dir_stage_reset();
 	dc_reset();
 	fs_reset();
-	g_dir_test_app = POLICY_ID_NONE;
+	g_test_app = 0;
 }
 
 /* ---- the kernel hash, as this harness uses it ------------------------ */
@@ -1669,7 +1676,7 @@ static void scenario_boundaries(void)
 		last.len = 0;
 		last.hash = vfs_hash_at(PARENT, (const u8 *)"com.hidden.one",
 					(u32)strlen("com.hidden.one"));
-		g_dir_test_app = 123;
+		g_test_app = 124;
 		CHECK(tosya_dir_walk_last(&g_pdent[PARENT], &last, &mb, &mh) ==
 			      0,
 		      "len 0 reads no bytes and matches nothing");
@@ -1895,8 +1902,9 @@ static void scenario_flood(void)
 /*
  * The perfect table's claim, for the four shapes that made the old probe budget
  * fail: every published pair has a slot of its own, so every pair is answered by
- * exactly one slot read.  hits == pairs is the assertion; probe_reads == pairs is
- * the evidence that no query read a second slot.
+ * its own slot.  hits == pairs is the assertion; that a query reads exactly one
+ * slot is a per-line count of the lifted block (scripts/dir_work_gcov.py over a
+ * run's block.gcov), not a counter here.
  */
 static void scenario_perfect(void)
 {
@@ -1911,7 +1919,7 @@ static void scenario_perfect(void)
 		const u32 names = shapes[s][0];
 		const u32 callers = shapes[s][1];
 		const u64 pairs = (u64)names * callers;
-		u64 hit = 0, reads, fast_reads, slot_answers, slot_falls;
+		u64 hit = 0;
 		char name[32];
 		const struct dir_index *ix;
 
@@ -1927,40 +1935,20 @@ static void scenario_perfect(void)
 		CHECK(apply() == 0, "the perfect-shape set applied");
 		ix = g_dir_guard[0]->idx;
 		CHECK(ix != NULL, "the perfect-shape index exists");
-		g_dir_test_probe_reads = 0;
-		g_dir_test_fast_reads = 0;
-		g_dir_test_slot_answers = 0;
-		g_dir_test_slot_falls = 0;
 		for (i = 0; i < names; i++)
 			for (j = 0; j < callers; j++) {
 				snprintf(name, sizeof(name), "com.perfect.%04u",
 					 i);
 				hit += walk(name, j, 0).hit;
 			}
-		reads = g_dir_test_probe_reads;
-		fast_reads = g_dir_test_fast_reads;
-		slot_answers = g_dir_test_slot_answers;
-		slot_falls = g_dir_test_slot_falls;
 		printf("csv,perfect,names=%u,callers=%u,pairs=%llu,hits=%llu,"
-		       "fast_slot_reads=%llu,slot_reads_per_query=%.3f,"
-		       "walk_slot_reads=%llu,mask_direct=%llu,mask_table=%llu,"
 		       "slots=%u,buckets=%u,load=%.3f,index_bytes=%u,nent=%u\n",
 		       names, callers, (unsigned long long)pairs,
-		       (unsigned long long)hit, (unsigned long long)fast_reads,
-		       (double)fast_reads / (double)pairs,
-		       (unsigned long long)reads,
-		       (unsigned long long)slot_answers,
-		       (unsigned long long)slot_falls, 1u << ix->bits,
+		       (unsigned long long)hit, 1u << ix->bits,
 		       1u << ix->bucket_bits,
 		       (double)pairs / (double)(1u << ix->bits), ix->bytes,
 		       ix->nent);
 		CHECK(hit == pairs, "every pair in the shape is hidden");
-		CHECK(fast_reads == pairs,
-		      "every hidden query read exactly one slot (no probe loop)");
-		CHECK(slot_answers + slot_falls == pairs,
-		      "each cold mask is answered by the direct map or the table");
-		CHECK(reads == pairs + slot_falls,
-		      "a direct answer costs no perfect-table slot, a fallback costs one");
 		CHECK((u64)pairs * 5u <= (u64)(1u << ix->bits) * 3u,
 		      "the table is at most 0.6 full");
 	}
@@ -2107,7 +2095,7 @@ static void scenario_second_dentry(void)
 		last.name = local;
 		last.len = 14;
 		last.hash = kernel_full_name_hash(&alias, local, 14);
-		g_dir_test_app = 123;
+		g_test_app = 124;
 		printf("csv,alias,hash_registered=%#x,hash_alias=%#x,equal=%d\n",
 		       vfs_hash_at(PARENT, local, 14), last.hash,
 		       last.hash == vfs_hash_at(PARENT, local, 14));
@@ -2143,9 +2131,8 @@ static void scenario_hash_vector(void)
 
 /*
  * The caller bitmap: one bit per app id, set at publication for every caller a pair
- * names. A caller its bit does not name is out before a key is made -- the counter
- * says so, not just the answer -- and a caller-0 record sets every bit, because it
- * answers for every caller.
+ * names. A caller its bit does not name is out before a key is made, and a caller-0
+ * record sets every bit, because it answers for every caller.
  */
 static void scenario_caller_bits(void)
 {
@@ -2153,7 +2140,7 @@ static void scenario_caller_bits(void)
 	const u32 len = (u32)strlen(hidden);
 	const struct dir_index *ix;
 	struct walkres w;
-	u32 km, i, bits;
+	u32 i, bits;
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
@@ -2182,36 +2169,25 @@ static void scenario_caller_bits(void)
 	CHECK(w.hit == 1 && w.rc == -ENOENT,
 	      "a caller the bitmap names sees the name hidden");
 
-	/* A caller without one: no hit, no key, no slot read. */
-	km = g_dir_test_key_makes;
-	g_dir_test_probe_reads = 0;
+	/* A caller without one: no hit, and the bitmap is what said so. */
 	w = walk(hidden, 999, 0);
-	printf("csv,bits,caller=10999,hit=%d,key_makes=%u,slot_reads=%llu,rc=%d\n",
-	       w.hit, g_dir_test_key_makes - km,
-	       (unsigned long long)g_dir_test_probe_reads, w.rc);
+	printf("csv,bits,caller=10999,hit=%d,rc=%d\n", w.hit, w.rc);
 	CHECK(w.hit == 0 && w.rc == 0,
 	      "a caller the bitmap does not name is not hidden");
-	CHECK(g_dir_test_key_makes == km, "and no key was made for it");
-	CHECK(g_dir_test_probe_reads == 0u, "and no slot was read for it");
 
 	/* The same for a number that is not an app id at all. */
-	km = g_dir_test_key_makes;
 	CHECK(dir_index_hidden(ix, POLICY_ID_NONE, ix->name_hash[0], len,
 			       dir_head8((const u8 *)hidden, len),
 			       dir_tail8((const u8 *)hidden, len)) ==
 		      DIR_HIT_NONE,
 	      "a caller outside the app range finds nothing");
-	CHECK(g_dir_test_key_makes == km, "and makes no key either");
 
 	/* A caller with a bit goes on to the table, and the table answers. */
-	km = g_dir_test_key_makes;
 	CHECK(dir_index_hidden(ix, 124, ix->name_hash[0], len,
 			       dir_head8((const u8 *)hidden, len),
 			       dir_tail8((const u8 *)hidden, len)) ==
 		      DIR_HIT_NONE,
 	      "the other caller's own pair is the table's answer");
-	CHECK(g_dir_test_key_makes == km + 1u,
-	      "a caller the bitmap names does make its key");
 
 	/* A caller-0 record sets every bit: it answers for every caller. */
 	stage(TOSYA_APP_SPAN, "uid_10350");

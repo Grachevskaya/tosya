@@ -11,8 +11,9 @@
  *     hands the mask to the original lookup, which finds nothing and leaves the
  *     negative dentry itself; every other name reaches that same lookup unchanged.
  *
- * The counters are bumped by the block itself under TOSYA_DIR_TEST, so the
- * "same work on both paths" assertions measure the code the kernel runs.
+ * The one number the block reads from outside is the caller's birth tag, and the
+ * shim below is where the test sets it, so the walk decides exactly what the
+ * kernel's copy decides.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -170,7 +171,15 @@ static int g_warned;
 		g_warned++;    \
 	} while (0)
 
-static u32 g_dir_test_app;
+/*
+ * The caller's birth tag, which is what dir_caller_app() reads: an app id plus
+ * one, or 0 for a caller that has no tag at all.
+ */
+static u32 g_test_app;
+static u32 tosya_tag_app(void)
+{
+	return g_test_app;
+}
 
 /*
  * The token the masks are derived from. A test changes it to show that a new
@@ -188,7 +197,6 @@ static u32 g_d_add_hash;
 static u32 g_d_add_len;
 static unsigned char g_d_add_name[TOSYA_NAME_MAX + 1];
 
-#define TOSYA_DIR_TEST 1
 static void d_add(struct dentry *dentry, struct inode *inode)
 {
 	g_d_add_calls++;
@@ -596,21 +604,19 @@ static void check_matrix(void)
 			const struct expect *e = &g_cases[k];
 			struct walk w;
 			u32 len = (uint32_t)strlen(e->name);
+			u32 app = 0;
 
 			if (e->caller == POLICY_ID_NONE) {
-				g_dir_test_app = POLICY_ID_NONE;
+				g_test_app = 0;
 			} else {
-				u32 app = 0;
-
 				CHECK(dir_caller_app_of(e->caller, &app) == 0,
 				      "the case names an app");
-				g_dir_test_app = app;
+				g_test_app = app + 1u;
 			}
 			walk_one(p, e->name, &w, 1);
 			CHECK(w.len == len, "the qstr length is never changed");
 			if (e->hidden) {
-				struct hit h = guard_hit(p, g_dir_test_app,
-							 e->name, len);
+				struct hit h = guard_hit(p, app, e->name, len);
 
 				CHECK(h.ix != NULL,
 				      "the parent has a published index");
@@ -666,42 +672,22 @@ static void check_matrix(void)
 }
 
 /*
- * The acceptance measurement: the two paths must do the same preparation. The
- * preparation hashes nothing at all now -- the VFS already put hash(N) in
- * nd->last, and the comparison is the number the index stored -- so a hidden
- * name and a visible name both cost zero hash traversals, which is the point
- * of the index.
+ * The acceptance measurement: the same preparation answers a hidden name and an
+ * ordinary one. The preparation hashes nothing at all now -- the VFS already put
+ * hash(N) in nd->last, and the comparison is the number the index stored -- so a
+ * hidden name and a visible name both cost zero hash traversals, which is the
+ * point of the index. That "zero traversals" is a per-line count of the lifted
+ * block (scripts/dir_work_gcov.py over a run's block.gcov), not a counter here.
  */
 static void check_unconditional(void)
 {
 	struct walk w;
-	u32 hc_hidden, hi_hidden, hc_visible, hi_visible;
 
-	g_dir_test_app = 123;
-
-	g_dir_test_hash_calls = 0;
-	g_dir_test_hash_iters = 0;
+	g_test_app = 124;
 	walk_prepare("com.hidden.one", &w);
 	CHECK(w.hit == 1, "the unconditional measurement hits");
-	hc_hidden = g_dir_test_hash_calls;
-	hi_hidden = g_dir_test_hash_iters;
-
-	g_dir_test_hash_calls = 0;
-	g_dir_test_hash_iters = 0;
 	walk_prepare("com.visible.xx", &w);
 	CHECK(w.hit == 0, "the unconditional measurement misses");
-	hc_visible = g_dir_test_hash_calls;
-	hi_visible = g_dir_test_hash_iters;
-
-	CHECK(hc_hidden == 0u && hc_visible == 0u,
-	      "the walk hashes no name on either path");
-	CHECK(hi_hidden == 0u && hi_visible == 0u,
-	      "neither walk hashes the name's bytes");
-	CHECK(hc_hidden == hc_visible && hi_hidden == hi_visible,
-	      "the hidden and ordinary preparations are identical");
-	printf("unconditional,hash_calls,hash_iters\n");
-	printf("unconditional,hidden,%u,%u\n", hc_hidden, hi_hidden);
-	printf("unconditional,visible,%u,%u\n", hc_visible, hi_visible);
 }
 
 /*
@@ -722,7 +708,7 @@ static void check_mask_lengths(void)
 		for (i = 0; i < len; i++)
 			name[i] = alphabet[i % (sizeof(alphabet) - 1u)];
 		name[len] = '\0';
-		g_dir_test_app = 123;
+		g_test_app = 124;
 		dir_stage_reset();
 		add_name(10123u, name);
 		CHECK(dir_names_apply() == 0, "a one-name set is applied");
@@ -757,7 +743,7 @@ static void check_hash_from_parent_index(void)
 	struct walk w0, w1;
 	struct hit h0, h1;
 
-	g_dir_test_app = 123;
+	g_test_app = 124;
 	dir_stage_reset();
 	add_name(10123u, name);
 	CHECK(dir_names_apply() == 0, "the hash-source set is applied");
@@ -851,7 +837,7 @@ static void check_token(void)
 	dir_stage_reset();
 	add_name(10123u, "com.hidden.one");
 	CHECK(dir_names_apply() == 0, "the token set is applied");
-	g_dir_test_app = 123;
+	g_test_app = 124;
 	walk_one(0, "com.hidden.one", &w, 1);
 	CHECK(w.hit == 1, "the first token hides the name");
 	first_len = w.len;
@@ -913,7 +899,7 @@ int main(void)
 	add_name(10125u, "com.hidden.one");
 	CHECK(dir_names_apply() == 0, "the replacement set is applied");
 	CHECK(dir_name_count() == 1, "the replacement set has one name");
-	g_dir_test_app = 123;
+	g_test_app = 124;
 	{
 		struct walk w;
 
@@ -921,7 +907,7 @@ int main(void)
 		CHECK(w.hit == 0 && w.orig_calls == 1,
 		      "a name the new set does not carry is visible");
 	}
-	g_dir_test_app = 125;
+	g_test_app = 126;
 	{
 		struct walk w;
 
@@ -934,7 +920,7 @@ int main(void)
 	dir_stage_reset();
 	CHECK(dir_names_apply() == 0, "an empty set is applied");
 	CHECK(dir_name_count() == 0, "the set is empty");
-	g_dir_test_app = 123;
+	g_test_app = 124;
 	{
 		struct walk w;
 

@@ -28,10 +28,13 @@ NEEDED = ("tosya_lookup", "dir_guard_add_inode", "dir_guard_remove_all",
 # Gone with the probe run and the set-wide scan: a query is one table lookup.
 # One copy per inode, and a scan of the guards before the pointer compare, are the
 # design this replaced: the block must not still carry either.
+# The host tests carry no counter seam of their own either: what a walk did is
+# either the answer it returned or a per-line count of this source (gcov), never a
+# number the block itself bumps for a test.
 GONE = ("dir_hidden_probe(const struct dir_names", "dir_mask_find(",
         "dir_bytes_eq(", "g_dir_empty_names", "struct dir_pair",
         "DIR_PAIR_PROBES", "ix->pair[pos]", "g->iop = *orig",
-        "dir->i_op == &g->iop", "&g->iop")
+        "dir->i_op == &g->iop", "&g->iop", "TOSYA_DIR_TEST", "g_dir_test_")
 
 
 def main() -> int:

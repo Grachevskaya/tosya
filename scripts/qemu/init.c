@@ -586,9 +586,11 @@ int main(void)
 	 * What one walk into a protected parent costs above a walk into any other directory. Both names are the
 	 * same length and both are absent, so the filesystem does the same work in both cases and the difference
 	 * is this module: the guard test, the caller bitmap and the key it does not have to finish. Measured in
-	 * the same boot, which is what makes the number small enough to see.
+	 * the same boot, which is what makes the number small enough to see. Off unless asked for: it creates six
+	 * hundred entries and makes forty thousand syscalls, and a run that is checking something else should not
+	 * pay for that or have its own numbers disturbed by it.
 	 */
-	{
+	if (cmdline_has("tosya.gcost")) {
 		char guarded[64];
 		char plain[64];
 		enum { PAIR = 20000 };
