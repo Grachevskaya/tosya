@@ -372,6 +372,20 @@ static u32 full_name_hash(const void *salt, const char *name, unsigned int len)
 }
 
 #define d_backing_inode(d) ((d)->d_inode)
+/*
+ * <linux/bitops.h>: the index keeps one bit per app id, and one test of it is what
+ * a query does before it makes a key.
+ */
+#define BITS_TO_LONGS(nr) (((nr) + 63u) / 64u)
+static inline int test_bit(unsigned int nr, const volatile unsigned long *addr)
+{
+	return (int)((addr[nr / 64u] >> (nr % 64u)) & 1ul);
+}
+static inline void __set_bit(unsigned int nr, unsigned long *addr)
+{
+	addr[nr / 64u] |= 1ul << (nr % 64u);
+}
+
 #define kvcalloc(n, size, flags) kzalloc((size_t)(n) * (size_t)(size), (flags))
 
 #include "dir_block.inc"
@@ -1897,7 +1911,7 @@ static void scenario_perfect(void)
 		const u32 names = shapes[s][0];
 		const u32 callers = shapes[s][1];
 		const u64 pairs = (u64)names * callers;
-		u64 hit = 0, reads, fast_reads;
+		u64 hit = 0, reads, fast_reads, slot_answers, slot_falls;
 		char name[32];
 		const struct dir_index *ix;
 
@@ -1915,6 +1929,8 @@ static void scenario_perfect(void)
 		CHECK(ix != NULL, "the perfect-shape index exists");
 		g_dir_test_probe_reads = 0;
 		g_dir_test_fast_reads = 0;
+		g_dir_test_slot_answers = 0;
+		g_dir_test_slot_falls = 0;
 		for (i = 0; i < names; i++)
 			for (j = 0; j < callers; j++) {
 				snprintf(name, sizeof(name), "com.perfect.%04u",
@@ -1923,22 +1939,28 @@ static void scenario_perfect(void)
 			}
 		reads = g_dir_test_probe_reads;
 		fast_reads = g_dir_test_fast_reads;
+		slot_answers = g_dir_test_slot_answers;
+		slot_falls = g_dir_test_slot_falls;
 		printf("csv,perfect,names=%u,callers=%u,pairs=%llu,hits=%llu,"
 		       "fast_slot_reads=%llu,slot_reads_per_query=%.3f,"
-		       "walk_slot_reads=%llu,"
+		       "walk_slot_reads=%llu,mask_direct=%llu,mask_table=%llu,"
 		       "slots=%u,buckets=%u,load=%.3f,index_bytes=%u,nent=%u\n",
 		       names, callers, (unsigned long long)pairs,
 		       (unsigned long long)hit, (unsigned long long)fast_reads,
 		       (double)fast_reads / (double)pairs,
-		       (unsigned long long)reads, 1u << ix->bits,
+		       (unsigned long long)reads,
+		       (unsigned long long)slot_answers,
+		       (unsigned long long)slot_falls, 1u << ix->bits,
 		       1u << ix->bucket_bits,
 		       (double)pairs / (double)(1u << ix->bits), ix->bytes,
 		       ix->nent);
 		CHECK(hit == pairs, "every pair in the shape is hidden");
 		CHECK(fast_reads == pairs,
 		      "every hidden query read exactly one slot (no probe loop)");
-		CHECK(reads == pairs * 2u,
-		      "each walk is one query slot plus one cold mask slot");
+		CHECK(slot_answers + slot_falls == pairs,
+		      "each cold mask is answered by the direct map or the table");
+		CHECK(reads == pairs + slot_falls,
+		      "a direct answer costs no perfect-table slot, a fallback costs one");
 		CHECK((u64)pairs * 5u <= (u64)(1u << ix->bits) * 3u,
 		      "the table is at most 0.6 full");
 	}
@@ -2070,8 +2092,8 @@ static void scenario_second_dentry(void)
 	alias.refs = 1;
 	memset(&alias_op, 0, sizeof(alias_op));
 	alias_op.lookup = orig_lookup;
-	/* dir_guard_of() also wants i_op to be the copy, so point the inode at it. */
-	g_parent[PARENT].i_op = &g_dir_guard[0]->iop;
+	/* dir_guard_of() also wants i_op to be the module's one table. */
+	g_parent[PARENT].i_op = &g_dir_iop;
 	(void)alias_op;
 	w = walk_at(0, (const u8 *)"com.hidden.one", 14, 123, 0);
 	/* walk_at() hashes with the registered dentry; do it by hand for the alias. */
@@ -2119,6 +2141,274 @@ static void scenario_hash_vector(void)
 	}
 }
 
+/*
+ * The caller bitmap: one bit per app id, set at publication for every caller a pair
+ * names. A caller its bit does not name is out before a key is made -- the counter
+ * says so, not just the answer -- and a caller-0 record sets every bit, because it
+ * answers for every caller.
+ */
+static void scenario_caller_bits(void)
+{
+	const char *hidden = "com.hidden.one";
+	const u32 len = (u32)strlen(hidden);
+	const struct dir_index *ix;
+	struct walkres w;
+	u32 km, i, bits;
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	stage(123, hidden);
+	stage(124, "uid_10350");
+	CHECK(apply() == 0, "the set applied");
+	ix = g_dir_guard[0]->idx;
+	CHECK(ix != NULL, "the parent has an index");
+	fs_reset();
+	fs_add((const u8 *)hidden, len);
+
+	/* Exactly the callers the pairs name, and no others. */
+	bits = 0;
+	for (i = 0; i < TOSYA_APP_SPAN; i++)
+		bits += test_bit(i, ix->callers) != 0;
+	printf("csv,bits,set_apps=%u,has_wild=%u,nent=%u\n", bits, ix->has_wild,
+	       ix->nent);
+	CHECK(bits == 2u, "exactly the two callers the pairs name are set");
+	CHECK(test_bit(123, ix->callers) && test_bit(124, ix->callers),
+	      "each pair's caller has its bit");
+	CHECK(!test_bit(125, ix->callers), "a caller no pair names has none");
+	CHECK(ix->has_wild == 0u, "and the set carries no wildcard");
+
+	/* A caller with a bit hides the name. */
+	w = walk(hidden, 123, 0);
+	CHECK(w.hit == 1 && w.rc == -ENOENT,
+	      "a caller the bitmap names sees the name hidden");
+
+	/* A caller without one: no hit, no key, no slot read. */
+	km = g_dir_test_key_makes;
+	g_dir_test_probe_reads = 0;
+	w = walk(hidden, 999, 0);
+	printf("csv,bits,caller=10999,hit=%d,key_makes=%u,slot_reads=%llu,rc=%d\n",
+	       w.hit, g_dir_test_key_makes - km,
+	       (unsigned long long)g_dir_test_probe_reads, w.rc);
+	CHECK(w.hit == 0 && w.rc == 0,
+	      "a caller the bitmap does not name is not hidden");
+	CHECK(g_dir_test_key_makes == km, "and no key was made for it");
+	CHECK(g_dir_test_probe_reads == 0u, "and no slot was read for it");
+
+	/* The same for a number that is not an app id at all. */
+	km = g_dir_test_key_makes;
+	CHECK(dir_index_hidden(ix, POLICY_ID_NONE, ix->name_hash[0], len,
+			       dir_head8((const u8 *)hidden, len),
+			       dir_tail8((const u8 *)hidden, len)) ==
+		      DIR_HIT_NONE,
+	      "a caller outside the app range finds nothing");
+	CHECK(g_dir_test_key_makes == km, "and makes no key either");
+
+	/* A caller with a bit goes on to the table, and the table answers. */
+	km = g_dir_test_key_makes;
+	CHECK(dir_index_hidden(ix, 124, ix->name_hash[0], len,
+			       dir_head8((const u8 *)hidden, len),
+			       dir_tail8((const u8 *)hidden, len)) ==
+		      DIR_HIT_NONE,
+	      "the other caller's own pair is the table's answer");
+	CHECK(g_dir_test_key_makes == km + 1u,
+	      "a caller the bitmap names does make its key");
+
+	/* A caller-0 record sets every bit: it answers for every caller. */
+	stage(TOSYA_APP_SPAN, "uid_10350");
+	CHECK(apply() == 0, "the wildcard set applied");
+	ix = g_dir_guard[0]->idx;
+	bits = 0;
+	for (i = 0; i < TOSYA_APP_SPAN; i++)
+		bits += test_bit(i, ix->callers) != 0;
+	printf("csv,bits,wildcard=1,set_apps=%u,of=%u\n", bits, TOSYA_APP_SPAN);
+	CHECK(bits == TOSYA_APP_SPAN, "a wildcard sets every caller's bit");
+	for (i = 0; i < 4u; i++)
+		CHECK(walk("uid_10350", 1000u + i * 1999u, 0).hit == 1,
+		      "a wildcard hides its name from a caller no pair names");
+
+	/* An empty set has no bits: nothing can be hidden by it. */
+	dir_stage_reset();
+	CHECK(apply() == 0, "the empty set is applied");
+	ix = g_dir_guard[0]->idx;
+	bits = 0;
+	for (i = 0; i < TOSYA_APP_SPAN; i++)
+		bits += test_bit(i, ix->callers) != 0;
+	printf("csv,bits,empty_set=%u,has_wild=%u\n", bits, ix->has_wild);
+	CHECK(bits == 0u && ix->has_wild == 0u, "an empty set sets no bit");
+}
+
+/*
+ * The cold path's direct map has to answer exactly what the perfect table answers, for
+ * every input. For each stored mask of a set, 100 names derived from it are asked
+ * through both: the mask itself, the mask with one byte changed, the mask cut to
+ * another length, and names that are not masks at all. Every composed answer must be
+ * the table's, and a direct hit must be the table's answer too.
+ */
+static void scenario_mask_slot(void)
+{
+	const u32 nnames = 24;
+	const u32 per = 100;
+	const struct dir_index *ix;
+	u32 i, j, cases, agree, hits, falls, exact, exact_direct, firsts;
+	char name[32];
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	for (i = 0; i < nnames; i++) {
+		snprintf(name, sizeof(name), "com.slot.%03u", i);
+		stage(123, name);
+	}
+	CHECK(apply() == 0, "the mask-slot set applied");
+	ix = g_dir_guard[0]->idx;
+	CHECK(ix != NULL, "the parent has an index");
+	printf("csv,slot,nent=%u,slots=%u,positions=%u,cases=%u\n", ix->nent,
+	       1u << ix->bits, ix->mask_pos_mask + 1u, ix->nent * per);
+	CHECK((u32)ix->nent == nnames, "every staged name has an entry");
+
+	cases = agree = hits = falls = exact = exact_direct = 0;
+	for (i = 0; i < ix->nent; i++) {
+		const u8 *mask = ix->mask_ptr[i];
+		const u32 len = ix->set->ent[i].len;
+
+		for (j = 0; j < per; j++) {
+			u8 probe[TOSYA_NAME_MAX + 1];
+			u32 plen = len, hash;
+			u64 head, tail;
+			u32 fast, slow, both;
+
+			memcpy(probe, mask, len);
+			if (j == 0u) {
+				/* the mask itself: the direct map must answer */
+			} else if (j < 34u) {
+				/* one byte changed: another name of the same length */
+				const u32 at = (j - 1u) % len;
+
+				probe[at] =
+					(u8)(probe[at] ^ (u8)(1u << (j % 8u)));
+			} else if (j < 67u) {
+				/* the same bytes cut to another length */
+				plen = 1u + (j - 34u) % len;
+			} else {
+				/* a name that is not a mask at all */
+				u32 k;
+
+				plen = 1u + (j * 7u) % 40u;
+				for (k = 0; k < plen; k++)
+					probe[k] = (u8)('a' +
+							((k * 11u + j) % 26u));
+			}
+			hash = vfs_hash_at(PARENT, probe, plen);
+			head = dir_head8(probe, plen);
+			tail = dir_tail8(probe, plen);
+			fast = dir_index_mask_slot(ix, hash, plen, head, tail);
+			slow = dir_index_mask_perfect(ix, hash, plen, head,
+						      tail);
+			both = dir_index_mask(ix, hash, plen, head, tail);
+			cases++;
+			if (both == slow)
+				agree++;
+			else
+				CHECK(0,
+				      "the direct map and the table disagree");
+			if (fast != DIR_MASK_SLOT_MISS) {
+				hits++;
+				if (fast != slow)
+					CHECK(0,
+					      "a direct hit is not the table's answer");
+			} else {
+				falls++;
+			}
+			if (j == 0u) {
+				exact += both == i;
+				exact_direct += fast == i;
+			}
+		}
+	}
+	/*
+	 * A position two masks' hashes share keeps the first, so the other one is found
+	 * through the table: the number of direct answers is the number of positions the
+	 * masks occupy, and every mask is found either way.
+	 */
+	firsts = 0;
+	for (i = 0; i < ix->nent; i++)
+		firsts += ix->mask_slot[ix->mask_hash[i] & ix->mask_pos_mask] ==
+			  i + 1u;
+	printf("csv,slot,positions_taken=%u,of=%u,cases=%u,agree=%u,direct_hits=%u,falls=%u,exact=%u,exact_direct=%u\n",
+	       firsts, ix->nent, cases, agree, hits, falls, exact,
+	       exact_direct);
+	CHECK(cases == ix->nent * per, "every case ran");
+	CHECK(agree == cases, "every case answers as the perfect table does");
+	CHECK(exact == ix->nent,
+	      "every stored mask is found, direct or through the table");
+	CHECK(exact_direct == firsts,
+	      "exactly the masks that own their position answer directly");
+	CHECK(hits >= ix->nent && falls > 0u,
+	      "the direct map answered the masks and left the rest to the table");
+
+	/* A name whose four values the map cannot confirm is the table's answer. */
+	{
+		const u8 *mask = ix->mask_ptr[0];
+		const u32 len = ix->set->ent[0].len;
+		const u64 head = dir_head8(mask, len);
+		const u64 tail = dir_tail8(mask, len);
+		const u32 hash = ix->mask_hash[0];
+		u32 wrong = 0;
+
+		wrong += dir_index_mask(ix, hash, len, head ^ 1u, tail) !=
+			 dir_index_mask_perfect(ix, hash, len, head ^ 1u, tail);
+		wrong += dir_index_mask(ix, hash, len, head, tail ^ 1u) !=
+			 dir_index_mask_perfect(ix, hash, len, head, tail ^ 1u);
+		wrong += dir_index_mask(ix, hash, len + 1u, head, tail) !=
+			 dir_index_mask_perfect(ix, hash, len + 1u, head, tail);
+		printf("csv,slot,wrong_edges_and_len_disagree=%u,of=3\n",
+		       wrong);
+		CHECK(wrong == 0,
+		      "a wrong edge or length answers as the table does");
+	}
+	dir_stage_reset();
+	CHECK(apply() == 0, "the empty set is applied again");
+}
+
+/*
+ * One operations table for every protected inode: the fast path's first test is one
+ * compare against its address, so two registered parents have to be the same pointer,
+ * and teardown has to give each inode its own table back.
+ */
+static void scenario_shared_iop(void)
+{
+	u32 restored = 0;
+	int i;
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	printf("csv,iop,parent0=%p,parent1=%p,table=%p,lookup_is_tosya=%u,from_first=%u\n",
+	       (const void *)g_parent[0].i_op, (const void *)g_parent[1].i_op,
+	       (const void *)&g_dir_iop, g_dir_iop.lookup == tosya_lookup,
+	       g_dir_iop.magic == g_orig[0].magic);
+	CHECK(g_parent[0].i_op == g_parent[1].i_op,
+	      "two registered parents are the same table");
+	CHECK(g_parent[0].i_op == &g_dir_iop,
+	      "and it is the module's one table");
+	CHECK(g_dir_iop.lookup == tosya_lookup,
+	      "whose lookup is the replaced one");
+	CHECK(g_dir_iop.magic == g_orig[0].magic,
+	      "made from the first parent's table, not a template");
+	for (i = 0; i < NPARENT; i++)
+		CHECK(g_parent[i].i_op != &g_orig[i],
+		      "no inode keeps a table of its own while registered");
+
+	dir_guard_remove_all();
+	CHECK(dir_guard_count() == 0, "every parent is released");
+	for (i = 0; i < NPARENT; i++)
+		restored += g_parent[i].i_op == &g_orig[i];
+	printf("csv,iop,after_remove_all,restored=%u,of=%u\n", restored,
+	       (u32)NPARENT);
+	CHECK(restored == NPARENT, "each inode has its own table back");
+	for (i = 0; i < NPARENT; i++)
+		CHECK(g_parent[i].i_op->magic == g_orig[i].magic,
+		      "and it is that inode's own, not the first one's");
+}
+
 static const struct {
 	const char *id;
 	void (*fn)(void);
@@ -2144,6 +2434,9 @@ static const struct {
 	{ "salt-per-parent", scenario_salt_per_parent },
 	{ "uid-names", scenario_uid_names },
 	{ "rename-unlink", scenario_rename_unlink },
+	{ "caller-bits", scenario_caller_bits },
+	{ "mask-slot", scenario_mask_slot },
+	{ "shared-iop", scenario_shared_iop },
 };
 
 int main(int argc, char **argv)

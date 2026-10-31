@@ -23,11 +23,15 @@ NEEDED = ("tosya_lookup", "dir_guard_add_inode", "dir_guard_remove_all",
           "dir_vfs_hash(", "dir_index_build(", "dir_index_hidden(",
           "dir_index_mask(", "dir_index_lookup(", "dir_index_pos(",
           "dir_index_bucket(", "dir_guards_index(", "tosya_dir_walk_last(",
-          "dir_edge8(", "full_name_hash(", "g->orig->lookup(")
+          "dir_edge8(", "full_name_hash(", "g->orig->lookup(", "g_dir_iop",
+          "dir_index_caller(", "dir_index_mask_slot(", "dir_mask_slot_fill(")
 # Gone with the probe run and the set-wide scan: a query is one table lookup.
+# One copy per inode, and a scan of the guards before the pointer compare, are the
+# design this replaced: the block must not still carry either.
 GONE = ("dir_hidden_probe(const struct dir_names", "dir_mask_find(",
         "dir_bytes_eq(", "g_dir_empty_names", "struct dir_pair",
-        "DIR_PAIR_PROBES", "ix->pair[pos]")
+        "DIR_PAIR_PROBES", "ix->pair[pos]", "g->iop = *orig",
+        "dir->i_op == &g->iop", "&g->iop")
 
 
 def main() -> int:

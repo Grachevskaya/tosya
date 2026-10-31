@@ -270,6 +270,20 @@ static u32 full_name_hash(const void *salt, const char *name, unsigned int len)
 
 /* The block reaches the inode through the dentry it was handed. */
 #define d_backing_inode(d) ((d)->d_inode)
+/*
+ * <linux/bitops.h>: the index keeps one bit per app id, and one test of it is what
+ * a query does before it makes a key.
+ */
+#define BITS_TO_LONGS(nr) (((nr) + 63u) / 64u)
+static inline int test_bit(unsigned int nr, const volatile unsigned long *addr)
+{
+	return (int)((addr[nr / 64u] >> (nr % 64u)) & 1ul);
+}
+static inline void __set_bit(unsigned int nr, unsigned long *addr)
+{
+	addr[nr / 64u] |= 1ul << (nr % 64u);
+}
+
 /* One allocation for an index array, the way the block calls kvcalloc(). */
 #define kvcalloc(n, size, flags) kzalloc((size_t)(n) * (size_t)(size), (flags))
 

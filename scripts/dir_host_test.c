@@ -240,6 +240,20 @@ static u32 full_name_hash(const void *salt, const char *name, unsigned int len)
 
 /* The block reaches the inode through the dentry it was handed. */
 #define d_backing_inode(d) ((d)->d_inode)
+/*
+ * <linux/bitops.h>: the index keeps one bit per app id, and one test of it is what
+ * a query does before it makes a key.
+ */
+#define BITS_TO_LONGS(nr) (((nr) + 63u) / 64u)
+static inline int test_bit(unsigned int nr, const volatile unsigned long *addr)
+{
+	return (int)((addr[nr / 64u] >> (nr % 64u)) & 1ul);
+}
+static inline void __set_bit(unsigned int nr, unsigned long *addr)
+{
+	addr[nr / 64u] |= 1ul << (nr % 64u);
+}
+
 /* One allocation for an index array, the way the block calls kvcalloc(). */
 #define kvcalloc(n, size, flags) kzalloc((size_t)(n) * (size_t)(size), (flags))
 
@@ -510,20 +524,29 @@ static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
 
 /* ---- the assertions ---------------------------------------------------- */
 
+/*
+ * Every protected inode points at the module's one table: that identity is what the
+ * fast path compares, so three parents must be three pointers to the same copy, made
+ * from the first parent's table. Teardown gives each inode its own table back.
+ */
 static void check_copies(void)
 {
 	int i;
 
 	for (i = 0; i < NPARENT; i++) {
-		CHECK(g_parent[i].i_op != &g_orig[i], "inode has its own copy");
+		CHECK(g_parent[i].i_op == &g_dir_iop,
+		      "every protected inode points at the one table");
 		CHECK(g_parent[i].i_op->lookup == tosya_lookup,
-		      "the copy's lookup is the cold path");
-		CHECK(g_parent[i].i_op->permission == g_orig[i].permission,
-		      "permission is unchanged");
-		CHECK(g_parent[i].i_op->get_link == g_orig[i].get_link,
-		      "get_link is unchanged");
-		CHECK(g_parent[i].i_op->magic == g_orig[i].magic,
-		      "the rest of the table is a copy, not a template");
+		      "the table's lookup is the cold path");
+		CHECK(g_parent[i].i_op->permission == g_orig[0].permission,
+		      "permission is the first parent's, unchanged");
+		CHECK(g_parent[i].i_op->get_link == g_orig[0].get_link,
+		      "get_link is the first parent's, unchanged");
+		CHECK(g_parent[i].i_op->magic == g_orig[0].magic,
+		      "the rest of the table is that copy, not a template");
+		if (i > 0)
+			CHECK(g_parent[i].i_op == g_parent[0].i_op,
+			      "two parents share one table");
 	}
 	CHECK(g_parent[NPARENT].i_op == &g_orig[NPARENT],
 	      "an unregistered inode keeps its table");

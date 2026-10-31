@@ -5,10 +5,11 @@
  * A package's data lives in directories whose names are known before anything is
  * looked up: /data/user/<u>/<pkg> (which /data/data/<pkg> is the same inode as)
  * and /data/user_de/<u>/<pkg>. Hiding those names is therefore a question about one
- * dentry name, asked inside the parent: the parent inode's
- * i_op is copied -- one copy per inode, everything but ->lookup unchanged, so no
- * other inode and no shared const table is touched -- and the copy's ->lookup is
- * tosya_lookup().
+ * dentry name, asked inside the parent: the first parent's i_op is copied once --
+ * everything but ->lookup unchanged, so no shared const table is touched -- and every
+ * protected inode points at that one copy, whose ->lookup is tosya_lookup(). One
+ * address for all of them is what makes a walk's first test one pointer compare, and
+ * each record keeps the table its inode had, to answer with and to give back.
  *
  * The answer depends on who is asking, and the dcache is shared by everyone: a
  * name can be hidden from one caller and visible to the next. One inline hook,
@@ -22,11 +23,15 @@
  * 128-bit key; a query makes the same key from the same four values, reads one
  * displacement and one slot, and compares two 64-bit words. There is no probe
  * run and no retry: a published pair is at the slot the query computes. Reading
- * the edges is at most eight iterations each, never len.
+ * the edges is at most eight iterations each, never len. Before any of that a
+ * query tests one bit of publication's caller bitmap -- a caller no pair names is
+ * answered by that bit alone and never makes a key.
  *
  * A mask that the dcache does not have takes the ordinary slow path. The
- * replaced ->lookup finds the entry by the dentry's hash and its stored mask
- * bytes and hands the mask to the original lookup: the filesystem looks it up,
+ * replaced ->lookup finds the entry in the cold path's direct map -- a stored
+ * mask's own hash, masked to the table's size, points at it, so that is one load --
+ * or, when the map cannot answer, by one more lookup in the perfect table; either
+ * way the mask is then handed to the original lookup: the filesystem looks it up,
  * finds nothing, and leaves the negative dentry an absent name leaves, with the
  * revalidation state it gives its own entries. The first walk of a hidden name
  * therefore costs what the first walk of an absent one costs, and every walk
@@ -36,6 +41,7 @@
  * The caller is the same identity the uid policy uses: the app id a process was
  * born with (tosya_tag_app()), never the uid it happens to run as now.
  */
+#include <linux/bitops.h>
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/fs.h>
@@ -94,6 +100,13 @@ struct dir_ent {
 #define DIR_PH_SEEDS 8u
 /* Domain bit: a stored mask is in the same table as the names, and never aliases one. */
 #define DIR_KEY_MASK_BIT 0x8000000000000000ull
+/*
+ * The caller bitmap: one bit per app id, which is what makes dir_index_caller() one
+ * load and one test. The wildcard id has no bit of its own -- a caller-0 record is a
+ * pair for every caller, so publication sets every bit for it.
+ */
+#define DIR_CALLERS_BYTES \
+	(BITS_TO_LONGS(TOSYA_APP_SPAN) * sizeof(unsigned long))
 
 /*
  * A pair slot is the caller and the entry index + 1, packed into one word: the
@@ -131,12 +144,6 @@ struct dir_names {
 };
 
 /*
- * One protected parent: the inode, the dentry the cache is asked through, the
- * table it had, and the copy the inode points at now. The numbers are the
- * record's identity in a report; the pointer comparison in tosya_lookup() is
- * what finds it, because each inode has a copy of its own.
- */
-/*
  * One key: the name's hash, length, head8 and tail8 folded into 128 bits by
  * dir_key_make(). A probe compares w0 and w1 and nothing else -- no bytes, no
  * length and no second hash.
@@ -165,10 +172,17 @@ struct dir_slot {
  * publication, so a query compares the number the kernel computed instead of hashing the name again:
  * nothing in the fast path depends on how long the name is.
  *
- * It is one allocation: the header, the slots, the displacements and the per-entry arrays sit behind
- * the pointers below and are released with the header, after a grace period. A reader takes the
- * pointer with rcu_dereference() inside rcu_read_lock() and reads the arrays through it, so the arrays
- * have to outlive exactly what the header does.
+ * It is one allocation: the header, the slots, the mask's direct map, the caller bitmap, the
+ * displacements and the per-entry arrays sit behind the pointers below and are released with the
+ * header, after a grace period. A reader takes the pointer with rcu_dereference() inside
+ * rcu_read_lock() and reads the arrays through it, so the arrays have to outlive exactly what the
+ * header does.
+ *
+ * Two of those arrays carry the query out of the table entirely. @callers holds one bit per app id,
+ * set at publication for every caller a pair names, so a caller no pair names is answered "nothing
+ * is hidden" by one bit test and never reaches dir_key_make(). @mask_slot is the cold path's direct
+ * map: a stored mask's own hash, masked to the table's size, points straight at its entry, so the
+ * slow path reads one word where it used to multiply its key through the perfect table again.
  */
 struct dir_index {
 	const struct dir_names *set;
@@ -182,8 +196,11 @@ struct dir_index {
 	u32 shift1; // 64 - bucket_bits
 	u32 shift2; // 64 - bits
 	u32 has_wild; // this set has a caller-0 pair
+	u32 mask_pos_mask; // @mask_slot's size: (1 << bits) - 1
 	u32 bytes; // the whole allocation, so a test can print it
 	struct dir_slot *slot; // [1 << bits] keyed by the caller and the name
+	u32 *mask_slot; // [1 << bits] a stored mask's entry index + 1
+	unsigned long *callers; // [BITS_TO_LONGS(span)] the app ids a pair names
 	u32 *disp; // [1 << bucket_bits] displacement per bucket
 	struct dir_key *name_key; // [nent] the name's 128-bit key
 	const u8 **mask_ptr; // [nent] the stored mask bytes, one load from a hit
@@ -192,8 +209,13 @@ struct dir_index {
 	struct rcu_head rcu;
 };
 
+/*
+ * One protected parent: the inode, the dentry the cache is asked through, the
+ * table it had, and its index of the published set. The numbers are the record's
+ * identity in a report; a lookup finds it by its inode, after one pointer compare
+ * against g_dir_iop.
+ */
 struct dir_guard {
-	struct inode_operations iop;
 	struct inode *inode;
 	struct dentry *dentry;
 	const struct inode_operations *orig;
@@ -227,6 +249,16 @@ static struct dir_names *g_dir_retired;
  * of a directory would take the directory away from every process on the device.
  */
 static const struct inode_operations *g_dir_fallback;
+/*
+ * The one table every protected inode points at: the first registered parent's table with ->lookup
+ * replaced, copied once and never written again. A walk's first test is therefore one load and one
+ * compare against this address -- no inode scan, no inode number, no second load -- and only an inode
+ * that passed it has its record looked up. The rest of the table stays the filesystem's, which is what
+ * the first parent's is: every protected parent is on the same filesystem. Each record keeps its own
+ * ->orig, so the filesystem's own lookup is still the one each parent's names are answered by, and
+ * unloading puts each inode's own table back.
+ */
+static struct inode_operations g_dir_iop;
 static struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
 static u32 g_dir_guards;
 /*
@@ -266,6 +298,9 @@ static u32 g_dir_test_hash_iters;
 static u64 g_dir_test_probe_reads; /* slot reads, one per direct lookup */
 static u64 g_dir_test_fast_reads; /* slot reads made by dir_index_hidden() */
 static u32 g_dir_test_walk_hits;
+static u32 g_dir_test_key_makes; /* queries that reached dir_key_make() */
+static u32 g_dir_test_slot_answers; /* mask queries the direct map answered */
+static u32 g_dir_test_slot_falls; /* mask queries that asked the perfect table */
 #endif
 
 /*
@@ -567,12 +602,27 @@ static inline u32 dir_index_lookup(const struct dir_index *ix,
 }
 
 /*
- * The entry this caller hides, or DIR_HIT_NONE. One key made from the values the
- * walk already has and one direct lookup answer the caller's own pair. A
- * caller-0 record is the only pair a caller does not name itself, so a set that
- * has one is flagged at publication and its wildcard key is a second direct
- * lookup -- not a retry of the first, and not a scan: both keys are in the table
- * and each answers at its own slot.
+ * Whether this index can answer for @app at all. One bit per app id, set at
+ * publication for every caller a pair names; a caller-0 record is a pair for every
+ * caller, so a set that has one has every bit set. The id is bounded before the
+ * load: a number no app id is -- POLICY_ID_NONE, or the wildcard id the pairs use --
+ * has no bit of its own, and only a wildcard record can answer it.
+ */
+static inline bool dir_index_caller(const struct dir_index *ix, u32 app)
+{
+	if (app < TOSYA_APP_SPAN)
+		return test_bit(app, ix->callers) != 0;
+	return ix->has_wild != 0u;
+}
+
+/*
+ * The entry this caller hides, or DIR_HIT_NONE. The caller's bit first: a caller no
+ * pair in this index names cannot be answered here, and no key is made for it. Then
+ * one key from the values the walk already has and one direct lookup answer the
+ * caller's own pair. A caller-0 record is the only pair a caller does not name
+ * itself, so a set that has one is flagged at publication and its wildcard key is a
+ * second direct lookup -- not a retry of the first, and not a scan: both keys are in
+ * the table and each answers at its own slot.
  */
 static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 			    u32 len, u64 head8, u64 tail8)
@@ -581,10 +631,18 @@ static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 	const u64 before = g_dir_test_probe_reads;
 #endif
 	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
-	const struct dir_key name =
-		dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
-	const struct dir_key key = dir_pair_key(&name, own_app);
-	u32 hit = dir_index_lookup(ix, &key);
+	struct dir_key name, key;
+	u32 hit;
+
+	/* One compare, one load, one test, one branch: a caller the set does not name. */
+	if (!dir_index_caller(ix, own_app))
+		return DIR_HIT_NONE;
+#ifdef TOSYA_DIR_TEST
+	g_dir_test_key_makes++;
+#endif
+	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
+	key = dir_pair_key(&name, own_app);
+	hit = dir_index_lookup(ix, &key);
 
 	if (ix->has_wild != 0u && own_app != TOSYA_APP_SPAN) {
 		const struct dir_key wild = dir_pair_key(&name, TOSYA_APP_SPAN);
@@ -600,18 +658,71 @@ static u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 }
 
 /*
- * The entry whose stored mask the dentry carries, when the slow path is handed
- * one. The mask lives in the same table, under a key with the mask domain bit, so
- * the cold path is also exactly one direct lookup.
+ * The mask direct map's "the table has to answer": not an entry index (those are
+ * below TOSYA_HIDDEN_MAX) and not DIR_HIT_NONE, which is a real answer.
  */
-static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
-			  u64 head8, u64 tail8)
+#define DIR_MASK_SLOT_MISS 0xfffffffeu
+
+/*
+ * The cold path's first attempt. Publication put the first stored mask whose hash
+ * lands on a position in that position, so one load and one compare find the mask a
+ * dentry carries: the four values the key is made from are the four it stored. A
+ * position another mask's hash already took, or one the four values do not confirm,
+ * is left to the perfect table -- which is exact for every input, so this is only
+ * ever a shortcut to the entry that table would name.
+ */
+static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
+				      u32 len, u64 head8, u64 tail8)
+{
+	const u32 v = ix->mask_slot[hash & ix->mask_pos_mask];
+	const u32 e = v - 1u;
+
+	if (v == 0u)
+		return DIR_MASK_SLOT_MISS;
+	/*
+	 * The entry's own four values, compared with the query's: equal means the
+	 * table would answer with this entry, because the first entry a position
+	 * took is also the first the perfect table was given for that key.
+	 */
+	if (ix->mask_hash[e] != hash || ix->set->ent[e].len != len ||
+	    dir_head8(ix->mask_ptr[e], len) != head8 ||
+	    dir_tail8(ix->mask_ptr[e], len) != tail8)
+		return DIR_MASK_SLOT_MISS;
+#ifdef TOSYA_DIR_TEST
+	g_dir_test_slot_answers++;
+#endif
+	return e;
+}
+
+/*
+ * The table's own answer: the mask lives in the same table as the names, under a key
+ * with the mask domain bit, so this is one direct lookup.
+ */
+static u32 dir_index_mask_perfect(const struct dir_index *ix, u32 hash, u32 len,
+				  u64 head8, u64 tail8)
 {
 	struct dir_key key =
 		dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
 
 	key.w1 ^= DIR_KEY_MASK_BIT;
 	return dir_index_lookup(ix, &key);
+}
+
+/*
+ * The entry whose stored mask the dentry carries, when the slow path is handed one:
+ * the direct map first, the perfect table when it cannot answer.
+ */
+static u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
+			  u64 head8, u64 tail8)
+{
+	const u32 e = dir_index_mask_slot(ix, hash, len, head8, tail8);
+
+	if (e != DIR_MASK_SLOT_MISS)
+		return e;
+#ifdef TOSYA_DIR_TEST
+	g_dir_test_slot_falls++;
+#endif
+	return dir_index_mask_perfect(ix, hash, len, head8, tail8);
 }
 
 /*
@@ -677,6 +788,26 @@ static bool dir_item_add(struct dir_item *items, u32 *used, u32 cap, u32 *n,
 		pos = (pos + 1u) & mask;
 	}
 	return false;
+}
+
+/*
+ * The cold path's direct map: one word per position, holding the first entry whose
+ * stored mask hashes there. A position two entries share keeps the first; the other
+ * one is answered by the perfect table below, which is why a conflict costs nothing
+ * but the fallback.
+ */
+static void dir_mask_slot_fill(struct dir_index *ix)
+{
+	u32 i;
+
+	memset(ix->mask_slot, 0,
+	       (size_t)(ix->mask_pos_mask + 1u) * sizeof(u32));
+	for (i = 0; i < ix->nent; i++) {
+		const u32 pos = ix->mask_hash[i] & ix->mask_pos_mask;
+
+		if (ix->mask_slot[pos] == 0u)
+			ix->mask_slot[pos] = i + 1u;
+	}
 }
 
 /* Fill's three answers: published, try another seed, or give up on allocation. */
@@ -764,8 +895,17 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		ent = DIR_PAIR_ENT(pair) - 1u;
 		if (ent >= nent)
 			goto out; /* the set disagrees with itself: no index */
-		if (app == TOSYA_APP_SPAN)
+		if (app == TOSYA_APP_SPAN) {
+			/*
+			 * Every caller's bit, because a caller-0 record answers every
+			 * caller: the query's test stays one test, and the wildcard key
+			 * is still the second lookup dir_index_hidden() makes.
+			 */
 			ix->has_wild = 1u;
+			memset(ix->callers, 0xff, DIR_CALLERS_BYTES);
+		} else {
+			__set_bit(app, ix->callers);
+		}
 		key = dir_pair_key(&ix->name_key[ent], app);
 		if (!dir_item_add(items, used, cap, &n, &key, ent + 1u))
 			goto out;
@@ -838,6 +978,7 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 	}
 	if ((u64)n * DIR_LOAD_DEN > (u64)slots * DIR_LOAD_NUM)
 		goto out;
+	dir_mask_slot_fill(ix);
 	ok = true;
 out:
 	kvfree(tmp_pos);
@@ -889,13 +1030,17 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		u32 seed;
 
 		/*
-		 * One allocation: the header, the perfect table, its
-		 * displacements, and the per-entry key and two hash arrays. A
-		 * slot is the 128-bit key itself, so a lookup compares two
-		 * words and never reaches into the set.
+		 * One allocation: the header, the perfect table, the cold path's
+		 * direct map, the caller bitmap, the displacements, and the
+		 * per-entry key and two hash arrays. A slot is the 128-bit key
+		 * itself, so a lookup compares two words and never reaches into
+		 * the set, and kvzalloc() leaves the bitmap and the direct map
+		 * zeroed, which is their "nothing here" state.
 		 */
 		total = sizeof(*ix) + 8u;
 		total += (size_t)slots * sizeof(struct dir_slot) + 8u;
+		total += (size_t)slots * sizeof(u32) + 8u;
+		total += DIR_CALLERS_BYTES + 8u;
 		total += disp + 8u;
 		total += keys + 8u;
 		total += ptrs + 8u;
@@ -907,6 +1052,10 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		p = DIR_ALIGN((u8 *)ix + sizeof(*ix));
 		ix->slot = (struct dir_slot *)p;
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(struct dir_slot));
+		ix->mask_slot = (u32 *)p;
+		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
+		ix->callers = (unsigned long *)p;
+		p = DIR_ALIGN(p + DIR_CALLERS_BYTES);
 		ix->disp = (u32 *)p;
 		p = DIR_ALIGN(p + disp);
 		ix->name_key = (struct dir_key *)p;
@@ -924,6 +1073,7 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		ix->bucket_bits = bucket_bits;
 		ix->shift1 = 64u - bucket_bits;
 		ix->shift2 = 64u - bits;
+		ix->mask_pos_mask = slots - 1u;
 		ix->bytes = (u32)total;
 		for (seed = 0; seed < DIR_PH_SEEDS; seed++) {
 			int rc;
@@ -1028,15 +1178,23 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 	return hit != 0u;
 }
 
+/*
+ * The record of one protected inode. One load and one compare come first: every inode
+ * this module protects points at the module's one table, and no other inode does, so a
+ * parent that was never registered leaves here -- the record scan below is only reached
+ * by an inode that is one of ours, and a walk of any other directory costs one compare.
+ */
 static struct dir_guard *dir_guard_of(struct inode *dir)
 {
-	const u32 n = smp_load_acquire(&g_dir_guards);
-	u32 i;
+	u32 i, n;
 
+	if (dir == NULL || READ_ONCE(dir->i_op) != &g_dir_iop)
+		return NULL;
+	n = smp_load_acquire(&g_dir_guards);
 	for (i = 0; i < n; i++) {
 		struct dir_guard *g = READ_ONCE(g_dir_guard[i]);
 
-		if (g != NULL && g->inode == dir && dir->i_op == &g->iop)
+		if (g != NULL && g->inode == dir)
 			return g;
 	}
 	return NULL;
@@ -1085,10 +1243,16 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 	if (len != 0 && len <= TOSYA_NAME_MAX) {
 		const struct dir_index *ix;
 		const u8 *name = dentry->d_name.name;
+		const u32 app = dir_caller_app();
 
 		rcu_read_lock();
 		ix = rcu_dereference(g->idx);
-		if (ix != NULL)
+		/*
+		 * The caller's bit first, as in the fast walk: a caller no pair in
+		 * this index names cannot be holding a mask of ours, and the key is
+		 * never made for it.
+		 */
+		if (ix != NULL && dir_index_caller(ix, app))
 			mask = dir_index_mask(ix, dentry->d_name.hash, len,
 					      dir_head8(name, len),
 					      dir_tail8(name, len)) !=
@@ -1116,9 +1280,10 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 }
 
 /*
- * One protected parent. The copy is the inode's own: two directories of the
- * same filesystem get two copies, so nothing that was not registered changes.
- * Called under g_dir_sem (writing) and g_dir_lock.
+ * One protected parent. The inode is pointed at the module's one copy of the table,
+ * which the first registration makes; nothing that was not registered changes, because
+ * an inode reaches the copy only by being given it here. Called under g_dir_sem
+ * (writing) and g_dir_lock.
  */
 static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 {
@@ -1131,8 +1296,16 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	orig = READ_ONCE(inode->i_op);
 	if (orig == NULL || orig->lookup == NULL)
 		return -EOPNOTSUPP;
-	if (g_dir_fallback == NULL)
-		g_dir_fallback = orig;
+	if (g_dir_fallback == NULL) {
+		/*
+		 * The first registration makes the one copy every protected inode
+		 * will point at -- a parent is on the same filesystem as the first
+		 * one -- and arms the answer for a record that is no longer there.
+		 */
+		g_dir_iop = *orig;
+		g_dir_iop.lookup = tosya_lookup;
+		smp_store_release(&g_dir_fallback, orig);
+	}
 	n = smp_load_acquire(&g_dir_guards);
 	for (i = 0; i < n; i++) {
 		g = READ_ONCE(g_dir_guard[i]);
@@ -1160,15 +1333,13 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	g->orig = orig;
 	g->dev = inode->i_sb->s_dev;
 	g->ino = inode->i_ino;
-	g->iop = *orig;
-	g->iop.lookup = tosya_lookup;
 	/*
-	 * The copy is complete before the inode can point at it, and the record
-	 * is complete before it can be found by a lookup.
+	 * The table is complete before any inode can point at it, and the record
+	 * is complete before a lookup can find it.
 	 */
 	WRITE_ONCE(g_dir_guard[n], g);
 	smp_store_release(&g_dir_guards, n + 1u);
-	WRITE_ONCE(inode->i_op, &g->iop);
+	WRITE_ONCE(inode->i_op, &g_dir_iop);
 	return 0;
 }
 
@@ -1448,7 +1619,7 @@ static void dir_guard_remove_all(void)
 
 		if (g == NULL)
 			continue;
-		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == &g->iop)
+		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == &g_dir_iop)
 			WRITE_ONCE(g->inode->i_op, g->orig);
 	}
 	old = rcu_dereference_protected(g_dir_names,
