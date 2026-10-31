@@ -49,7 +49,13 @@ if [ ! -f "$img" ]; then
 fi
 
 echo "== $kmi, 8 cpus, $(stat -c%s "$root/Image") byte image, $(stat -c%s "$img") byte disk"
-timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 \
+# Deterministic timing: every instruction costs the same virtual time, the clock the guest reads is driven by
+# that count instead of the host's, and TCG runs in one thread so the same boot does the same count twice.
+extra=()
+if [ -n "${TOSYA_QEMU_ICOUNT:-}" ]; then
+  extra=(-accel tcg,thread=single -icount "shift=${TOSYA_QEMU_ICOUNT},sleep=off" -rtc clock=vm)
+fi
+timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 "${extra[@]}" \
   -kernel "$root/Image" -initrd "$root/initramfs.cpio" \
   -device pcie-root-port,id=pcie_port1,chassis=1,slot=1 \
   -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1 \
