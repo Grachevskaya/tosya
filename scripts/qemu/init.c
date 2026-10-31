@@ -582,6 +582,59 @@ int main(void)
 		       te ? (double)shortt / (double)te : 0.0);
 	}
 
+	/*
+	 * What one walk into a protected parent costs above a walk into any other directory. Both names are the
+	 * same length and both are absent, so the filesystem does the same work in both cases and the difference
+	 * is this module: the guard test, the caller bitmap and the key it does not have to finish. Measured in
+	 * the same boot, which is what makes the number small enough to see.
+	 */
+	{
+		char guarded[64];
+		char plain[64];
+		enum { PAIR = 20000 };
+		unsigned long long freq = 0, ga = 0, pl = 0, a, b, c;
+		int i;
+
+		snprintf(guarded, sizeof(guarded), "/data/user/0/absent-%s",
+			 "A");
+		/*
+		 * The directory the plain name goes into has to have the shape of the guarded one, or the difference
+		 * measured here is the filesystem's index and not this module. It is filled with the same number of
+		 * names as /data/user/0 holds before the loop below starts.
+		 */
+		mkdir("/data/local", 0755);
+		mkdir("/data/local/tmp", 0777);
+		mkdir("/data/local/tmp/big", 0700);
+		snprintf(plain, sizeof(plain), "/data/local/tmp/big/absent-%s",
+			 "A");
+		for (i = 0; i < 600; i++) {
+			char mk[64];
+			int fd;
+
+			snprintf(mk, sizeof(mk), "/data/local/tmp/big/e%d", i);
+			fd = open(mk, O_CREAT | O_RDONLY, 0600);
+			if (fd >= 0)
+				close(fd);
+		}
+		printf("init: guard-cost filling done\n");
+		asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+		syscall(45, guarded, 0x1000);
+		syscall(45, plain, 0x1000);
+		for (int i = 0; i < PAIR; i++) {
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(a));
+			syscall(45, guarded, 0x1000);
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(b));
+			syscall(45, plain, 0x1000);
+			asm volatile("isb; mrs %0, cntvct_el0" : "=r"(c));
+			ga += b - a;
+			pl += c - b;
+		}
+		printf("init: guard-cost guarded=%.1fns plain=%.1fns delta=%.1fns\n",
+		       (double)ga / ((double)freq * PAIR) * 1e9,
+		       (double)pl / ((double)freq * PAIR) * 1e9,
+		       ((double)ga - (double)pl) / ((double)freq * PAIR) * 1e9);
+	}
+
 	g_fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
 	memset(&sa, 0, sizeof(sa));
 	sa.nl_family = AF_NETLINK;
