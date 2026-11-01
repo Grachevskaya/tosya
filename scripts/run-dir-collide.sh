@@ -65,6 +65,26 @@ done
 [ "$fail" = 0 ] || exit 1
 
 echo
+echo "== the concurrency scenarios under TSan (a race is the point) =="
+tsan=build/dir_collide_tsan
+clang "${cc_common[@]}" -fsanitize=thread -fno-omit-frame-pointer -O1 -I build -pthread \
+  -o "$tsan" scripts/dir_collide_test.c
+for sc in rcu-republish lifecycle shared-iop leak leak-device flood perfect; do
+  set +e
+  out=$(TSAN_OPTIONS="suppressions=$PWD/scripts/tsan.supp" timeout 600 "$tsan" "$sc" --threads "$threads" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" = 0 ]; then
+    echo "tsan,$sc,clean"
+  else
+    echo "tsan,$sc,rc=$rc"
+    printf '%s\n' "$out" | grep -E 'WARNING: ThreadSanitizer|#[0-9]+ .*(dir_block|dir_hook)' | head -8 | sed "s/^/  $sc /"
+    fail=1
+  fi
+done
+[ "$fail" = 0 ] || exit 1
+
+echo
 echo "== the same scenarios under ASan/UBSan (memory faults are the point) =="
 for sc in $scenarios; do
   case "$sc" in

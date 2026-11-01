@@ -19,6 +19,7 @@
 #endif
 #include <errno.h>
 #include <pthread.h>
+#include <malloc.h> /* mallinfo2(): what one publication keeps */
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -2385,6 +2386,95 @@ static void scenario_shared_iop(void)
 		      "and it is that inode's own, not the first one's");
 }
 
+/*
+ * What a device keeps paying for. A names stream is applied again whenever the policy changes, and the set it
+ * replaces is kept rather than freed, because a walk can still be holding a name pointer into it. That is a
+ * deliberate cost, so this measures it: what one apply adds, whether that cost is constant, and what is still
+ * live after a teardown.
+ */
+static void scenario_leak(void)
+{
+	enum { ROUNDS = 64 };
+	long base, after_first, per_apply = -1;
+	size_t heap0, heap1, per_apply_bytes = 0;
+	u32 i;
+	int steady = 1;
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	base = g_alloc_live;
+	heap0 = mallinfo2().uordblks;
+	stage(123, "com.hidden.one");
+	CHECK(apply() == 0, "the first set applied");
+	after_first = g_alloc_live;
+	for (i = 1; i < ROUNDS; i++) {
+		const long before = g_alloc_live;
+
+		CHECK(apply() == 0, "the set is applied again");
+		if (per_apply < 0)
+			per_apply = g_alloc_live - before;
+		else if (g_alloc_live - before != per_apply)
+			steady = 0;
+	}
+	heap1 = mallinfo2().uordblks;
+	/* Inside a sanitizer the C allocator is not the one counting: report "unknown", do not assert. */
+	if (heap1 > heap0)
+		per_apply_bytes = (size_t)((double)(heap1 - heap0) /
+					   (double)(ROUNDS - 1));
+	printf("csv,leak,rounds=%u,base=%ld,after_first=%ld,allocs_per_apply=%ld,bytes_per_apply=%zu,steady=%d,live=%ld,heap=%zu\n",
+	       (u32)ROUNDS, base, after_first, per_apply, per_apply_bytes,
+	       steady, g_alloc_live, (size_t)(heap1 - heap0));
+	CHECK(per_apply > 0, "an apply keeps the set it replaces");
+	CHECK(steady == 1, "and the cost of one apply does not grow");
+	dir_guard_remove_all();
+	printf("csv,leak,after_teardown,live=%ld,applies=%u\n", g_alloc_live,
+	       (u32)ROUNDS);
+}
+
+/*
+ * The same measurement at the shape a device has: the names it hides and the callers it hides them from. This is
+ * the number that matters, because this is what one policy change leaves behind.
+ */
+static void scenario_leak_device(void)
+{
+	enum { NAMES = 45, CALLERS = 13, ROUNDS = 16 };
+	size_t heap0, heap1;
+	long per_apply = -1;
+	u32 i, c;
+	char name[32];
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+	heap0 = mallinfo2().uordblks;
+	for (i = 0; i < ROUNDS; i++) {
+		dir_stage_reset();
+		for (c = 0; c < CALLERS; c++) {
+			u32 n;
+
+			for (n = 0; n < NAMES; n++) {
+				snprintf(name, sizeof(name), "com.hidden.%05u",
+					 n);
+				CHECK(dir_stage_add(c, (const u8 *)name,
+						    (u32)strlen(name)) == 0,
+				      "the name was staged");
+			}
+		}
+		CHECK(apply() == 0, "the set applied");
+		if (i == 0)
+			heap1 = mallinfo2().uordblks;
+	}
+	heap1 = mallinfo2().uordblks;
+	if (ROUNDS > 1 && heap1 > heap0)
+		per_apply = (long)((heap1 - heap0) / (size_t)(ROUNDS - 1));
+	printf("csv,leak,shape=names=%d,callers=%d,rounds=%d,pairs=%d,bytes_per_apply=%ld,live=%ld\n",
+	       NAMES, CALLERS, ROUNDS, NAMES * CALLERS, per_apply,
+	       g_alloc_live);
+	/* per_apply is -1 where the allocator does not count (a sanitizer build), and 0 is a real answer. */
+	CHECK(per_apply != 0,
+	      "a device-shaped policy change also keeps what it replaced");
+	dir_guard_remove_all();
+}
+
 static const struct {
 	const char *id;
 	void (*fn)(void);
@@ -2413,6 +2503,8 @@ static const struct {
 	{ "caller-bits", scenario_caller_bits },
 	{ "mask-slot", scenario_mask_slot },
 	{ "shared-iop", scenario_shared_iop },
+	{ "leak", scenario_leak },
+	{ "leak-device", scenario_leak_device },
 };
 
 int main(int argc, char **argv)
