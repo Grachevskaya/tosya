@@ -504,8 +504,9 @@ static const struct dir_index *guard_index(int parent)
 /* What that index answers for one caller and one name. */
 struct hit {
 	const struct dir_index *ix; /* the parent's index, or NULL */
-	const struct dir_ent *ent; /* the entry, NULL for a miss */
 	u32 idx; /* the entry number, DIR_HIT_NONE for a miss */
+	u32 hit; /* 1 when the index answered with an entry */
+	u32 ent_len; /* the entry's mask length, which is the name's */
 	u32 hash; /* the query hash: full_name_hash(parent, name) */
 };
 
@@ -516,7 +517,7 @@ struct hit {
  */
 static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
 {
-	struct hit h = { NULL, NULL, DIR_HIT_NONE, 0u };
+	struct hit h = { NULL, DIR_HIT_NONE, 0u, 0u, 0u };
 
 	h.ix = guard_index(parent);
 	if (h.ix == NULL)
@@ -525,8 +526,10 @@ static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
 	h.idx = dir_index_hidden(h.ix, app, h.hash, len,
 				 dir_head8((const u8 *)name, len),
 				 dir_tail8((const u8 *)name, len));
-	if (h.idx != DIR_HIT_NONE)
-		h.ent = &h.ix->set->ent[h.idx];
+	if (h.idx != DIR_HIT_NONE) {
+		h.hit = 1u;
+		h.ent_len = h.ix->mask_len[h.idx];
+	}
 	return h;
 }
 
@@ -620,9 +623,9 @@ static void check_matrix(void)
 
 				CHECK(h.ix != NULL,
 				      "the parent has a published index");
-				CHECK(h.ent != NULL,
+				CHECK(h.hit != 0u,
 				      "the parent's index reports the hidden name");
-				if (h.ent == NULL)
+				if (h.hit == 0u)
 					continue;
 				CHECK(w.hash == h.ix->mask_hash[h.idx],
 				      "the qstr hash is this parent's stored hash(M)");
@@ -634,8 +637,7 @@ static void check_matrix(void)
 				      "the filesystem leaves one negative dentry");
 				CHECK(w.orig_calls == 1,
 				      "the filesystem is asked about the mask, like any other name");
-				CHECK(memcmp(w.name,
-					     h.ix->set->arena + h.ent->mask_off,
+				CHECK(memcmp(w.name, h.ix->mask_ptr[h.idx],
 					     len) == 0,
 				      "nd->last.name is the entry's stored mask_bytes");
 				CHECK(memcmp(w.name, e->name, len) != 0,
@@ -717,12 +719,11 @@ static void check_mask_lengths(void)
 		      "every length is hidden through the walk, and answered by the filesystem");
 		CHECK(w.len == len, "the mask has the name's length");
 		h = guard_hit(0, 123, name, len);
-		CHECK(h.ent != NULL && h.ent->len == len,
+		CHECK(h.hit != 0u && h.ent_len == len,
 		      "the entry stores a mask of the name's length");
-		if (h.ent == NULL)
+		if (h.hit == 0u)
 			continue;
-		CHECK(memcmp(w.name, h.ix->set->arena + h.ent->mask_off, len) ==
-			      0,
+		CHECK(memcmp(w.name, h.ix->mask_ptr[h.idx], len) == 0,
 		      "the walk uses the entry's stored mask_bytes");
 		CHECK(memcmp(w.name, name, len) != 0,
 		      "the mask is not the name");
@@ -749,9 +750,9 @@ static void check_hash_from_parent_index(void)
 	CHECK(dir_names_apply() == 0, "the hash-source set is applied");
 	h0 = guard_hit(0, 123, name, 14);
 	h1 = guard_hit(1, 123, name, 14);
-	CHECK(h0.ent != NULL && h1.ent != NULL,
+	CHECK(h0.hit != 0u && h1.hit != 0u,
 	      "both parents index the hash-source name");
-	if (h0.ent == NULL || h1.ent == NULL)
+	if (h0.hit == 0u || h1.hit == 0u)
 		return;
 	walk_prepare(name, &w0);
 	walk_one(1, name, &w1, 0);
@@ -801,8 +802,8 @@ static void check_index_cost(void)
 	CHECK(ix0 != NULL && ix1 != NULL, "both parents publish an index");
 	h = guard_hit(0, 123, hit_name, 14);
 	CHECK(h.idx == 0, "the hidden name is found");
-	const u8 *mask = ix0->set->arena + ix0->set->ent[0].mask_off;
-	const u32 mask_len = ix0->set->ent[0].len;
+	const u8 *mask = ix0->mask_ptr[0];
+	const u32 mask_len = ix0->mask_len[0];
 
 	CHECK(h.hash == ix0->name_hash[0],
 	      "the query hash is the first parent's stored hash(N)");

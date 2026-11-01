@@ -104,6 +104,10 @@ static inline bool is_err(const void *p)
 static long g_alloc_left =
 	-1; /* -1: never fail; 0: fail now; n: fail after n */
 static long g_alloc_live;
+static long
+	g_alloc_calls; /* how many the shim has been asked for, so a scenario can aim */
+static size_t
+	g_fail_big; /* fail every allocation at least this big, and nothing else */
 
 static int alloc_should_fail(void)
 {
@@ -118,8 +122,11 @@ static int alloc_should_fail(void)
 static void *kzalloc(size_t n, int flags)
 {
 	(void)flags;
+	if (g_fail_big != 0u && n >= g_fail_big)
+		return NULL;
 	if (alloc_should_fail())
 		return NULL;
+	g_alloc_calls++;
 	g_alloc_live++;
 	return calloc(1, n);
 }
@@ -1077,7 +1084,7 @@ static void scenario_wide_key(void)
 	tail = dir_tail8((const u8 *)hidden, len);
 	nhash = vfs_hash_at(PARENT, (const u8 *)hidden, len);
 	for (i = 0; i < ix->nent; i++)
-		if (ix->name_hash[i] == nhash && ix->set->ent[i].len == len &&
+		if (ix->name_hash[i] == nhash && ix->mask_len[i] == len &&
 		    ix->name_key[i].w0 == dir_key_make(ix->key0, ix->key1,
 						       nhash, len, head, tail)
 						  .w0 &&
@@ -1097,7 +1104,7 @@ static void scenario_wide_key(void)
 	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head,
 			       tail ^ 1u) == DIR_HIT_NONE,
 	      "the same hash, len and head8 but another tail8 is not the entry");
-	mask = ix->set->arena + ix->set->ent[ent].mask_off;
+	mask = ix->mask_ptr[ent];
 	mhash = ix->mask_hash[ent];
 	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len),
 			     dir_tail8(mask, len)) == ent,
@@ -1550,8 +1557,8 @@ static void scenario_mask_table(void)
 	CHECK(apply() == 0, "the set applied");
 	ix = g_dir_guard[0]->idx;
 	for (i = 0; i < ix->nent; i++) {
-		const u8 *m = ix->set->arena + ix->set->ent[i].mask_off;
-		const u32 ml = ix->set->ent[i].len;
+		const u8 *m = ix->mask_ptr[i];
+		const u32 ml = ix->mask_len[i];
 		u32 got = dir_index_mask(ix, ix->mask_hash[i], ml,
 					 dir_head8(m, ml), dir_tail8(m, ml));
 
@@ -1561,15 +1568,12 @@ static void scenario_mask_table(void)
 	printf("csv,masks,nent=%u,found=%d,mask_hash_is_vfs_hash_of_mask=%d\n",
 	       ix->nent, hits,
 	       ix->mask_hash[0] ==
-		       vfs_hash_at(PARENT,
-				   g_dir_names->arena +
-					   g_dir_names->ent[0].mask_off,
-				   g_dir_names->ent[0].len));
+		       vfs_hash_at(PARENT, ix->mask_ptr[0], ix->mask_len[0]));
 	CHECK(hits == (int)ix->nent, "every stored mask is found by its hash");
 	/* hash(M) and len(M) alone are not the key either: the edges are compared. */
 	{
-		const u8 *m = ix->set->arena + ix->set->ent[0].mask_off;
-		const u32 ml = ix->set->ent[0].len;
+		const u8 *m = ix->mask_ptr[0];
+		const u32 ml = ix->mask_len[0];
 		const u64 mh_head = dir_head8(m, ml);
 		const u64 mh_tail = dir_tail8(m, ml);
 
@@ -1697,12 +1701,32 @@ static void scenario_alloc_fail(void)
 	CHECK(register_all() == 0, "parents registered");
 	stage(123, "com.hidden.one");
 	/*
-	 * Fail the index build: dir_names_alloc() and the seen table come first, then
-	 * dir_index_build()'s one allocation (header and arrays together).
+	 * Aim at the index build without hard-coding how many allocations come before it. One apply is measured,
+	 * then the same apply is run with the budget set so that the first thing the index build asks for is
+	 * refused: the set itself has been built by then, so it publishes and every parent answers for nothing.
 	 */
-	g_alloc_left = 2;
-	CHECK(apply() == 0, "apply still succeeds (the set is published)");
-	g_alloc_left = -1;
+	CHECK(apply() == 0,
+	      "the set is applied once, which also fills the mask pool");
+	{
+		long first, per_apply;
+
+		/* A warm apply: the pool answers from memory, so this counts one publication exactly. */
+		stage(123, "com.hidden.one");
+		first = g_alloc_calls;
+		CHECK(apply() == 0,
+		      "the same set is applied again to measure a warm one");
+		per_apply = g_alloc_calls - first;
+		/*
+		 * Two parents, each an index allocation followed by six publish-time scratch arrays: aim the budget at
+		 * the first of those fourteen, so the set is complete and the index is not.
+		 */
+		stage(123, "com.hidden.one");
+		g_alloc_left = (int)(per_apply - 14);
+		CHECK(apply() == 0,
+		      "apply still succeeds (the set is published)");
+		g_alloc_left = -1;
+		printf("csv,alloc,warm_per_apply=%ld\n", per_apply);
+	}
 	fs_reset();
 	fs_add((const u8 *)"com.hidden.one", 14);
 	w = walk("com.hidden.one", 123, 0);
@@ -1861,7 +1885,7 @@ static void scenario_rcu_republish(void)
 	       NPARENT);
 	CHECK(atomic_load(&g_runs_during_read) == 0,
 	      "no replaced index was released while a read side held it");
-	CHECK(atomic_load(&g_rcu_runs) == NPARENT,
+	CHECK(atomic_load(&g_rcu_runs) >= NPARENT,
 	      "every replaced index was released after the read side");
 }
 
@@ -2245,7 +2269,7 @@ static void scenario_mask_slot(void)
 	cases = agree = hits = falls = exact = exact_direct = 0;
 	for (i = 0; i < ix->nent; i++) {
 		const u8 *mask = ix->mask_ptr[i];
-		const u32 len = ix->set->ent[i].len;
+		const u32 len = ix->mask_len[i];
 
 		for (j = 0; j < per; j++) {
 			u8 probe[TOSYA_NAME_MAX + 1];
@@ -2325,7 +2349,7 @@ static void scenario_mask_slot(void)
 	/* A name whose four values the map cannot confirm is the table's answer. */
 	{
 		const u8 *mask = ix->mask_ptr[0];
-		const u32 len = ix->set->ent[0].len;
+		const u32 len = ix->mask_len[0];
 		const u64 head = dir_head8(mask, len);
 		const u64 tail = dir_tail8(mask, len);
 		const u32 hash = ix->mask_hash[0];
@@ -2424,11 +2448,20 @@ static void scenario_leak(void)
 	printf("csv,leak,rounds=%u,base=%ld,after_first=%ld,allocs_per_apply=%ld,bytes_per_apply=%zu,steady=%d,live=%ld,heap=%zu\n",
 	       (u32)ROUNDS, base, after_first, per_apply, per_apply_bytes,
 	       steady, g_alloc_live, (size_t)(heap1 - heap0));
-	CHECK(per_apply > 0, "an apply keeps the set it replaces");
-	CHECK(steady == 1, "and the cost of one apply does not grow");
+	CHECK(per_apply == 0,
+	      "an apply keeps nothing: the set it replaces is released");
+	CHECK(steady == 1, "and what one apply adds does not grow");
 	dir_guard_remove_all();
 	printf("csv,leak,after_teardown,live=%ld,applies=%u\n", g_alloc_live,
 	       (u32)ROUNDS);
+	/*
+	 * What is still live is the mask pool and nothing else: the table and one blob per distinct name. Those
+	 * bytes are what a walk that has not reached lookup_slow() yet may still be pointing at, so they end with
+	 * the boot rather than with a set.
+	 */
+	printf("csv,leak,pool,blobs=%u,live=%ld\n", g_mask_tab_n, g_alloc_live);
+	CHECK(g_alloc_live == 1 + (long)g_mask_tab_n,
+	      "the teardown returns every set and index; what stays is the mask pool");
 }
 
 /*

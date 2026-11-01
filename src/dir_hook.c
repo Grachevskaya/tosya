@@ -67,16 +67,14 @@
 #define DIR_ALIGN(p) ((u8 *)(((unsigned long)(p) + 7ul) & ~7ul))
 
 /*
- * One name in the published set: hashed for the pair table, kept in the arena
- * twice -- the original bytes a candidate is compared by, and the mask bytes
- * the walk puts in nd->last. The entry also carries hash(M), precomputed at
- * publication so the walk never has to hash the mask again.
+ * One name in the published set: hashed for the pair table, kept in the arena,
+ * and carrying hash(M) that publication computed. The mask bytes themselves are
+ * in the pool above, not here: they outlive every set.
  */
 struct dir_ent {
 	u64 hash; // the name's hash, for the pair table
 	u32 len;
 	u32 name_off;
-	u32 mask_off; // the stored mask bytes, one per name byte
 	u32 mask_hash; // hash(M), precomputed at publication
 };
 
@@ -123,24 +121,24 @@ struct dir_ent {
 #define DIR_HIT_NONE 0xffffffffu
 
 /*
- * The published set. It is never written after it is handed over: a lookup
- * reads the pointer once, inside its own RCU read side, and then only touches
- * this object. A replacement is built on the side and published with one store;
- * the one it replaces is kept on a retired list rather than freed, because a
- * walk can still be using a pointer into its mask bytes.
+ * The published set. It is never written after it is handed over: publication
+ * builds it, copies what a query needs into each parent's index, and publishes
+ * one pointer. Nothing holds a pointer into a set once its index is built -- the
+ * mask bytes a walk can carry live in the pool, and the name bytes are read only
+ * while the set is laid out -- so a replaced set is released after a grace period
+ * like any other RCU data.
  */
 struct dir_names {
 	u64 key0; // this set's token, mixed into every key
 	u64 key1;
 	u32 nent; // distinct names
 	u32 pair_bits; // pair table: 1 << pair_bits slots
-	u32 mask_bits; // cold-path mask table: 1 << mask_bits slots
 	u32 arena_bytes;
+	u32 key_words[4]; // the token in the form dir_mask_make() takes
 	struct dir_ent *ent; // [nent] distinct names
 	u32 *pair; // [1 << pair_bits], DIR_PAIR_MAKE(caller, ent + 1), 0 = empty
-	u32 *mask_slot; // [1 << mask_bits], entry index + 1, 0 = empty
-	u8 *arena; // the names, then the masks, then a zeroed TOSYA_NAME_MAX tail
-	struct dir_names *retired; // kept alive: nd->last may still point into it
+	u8 *arena; // the names, then a zeroed TOSYA_NAME_MAX tail
+	struct rcu_head rcu; // the set is released by a grace period
 };
 
 /*
@@ -185,7 +183,6 @@ struct dir_slot {
  * slow path reads one word where it used to multiply its key through the perfect table again.
  */
 struct dir_index {
-	const struct dir_names *set;
 	u64 key0; // the set's token, copied so a query loads it from here
 	u64 key1;
 	u64 ph_a1; // first level: multiply-shift into a bucket
@@ -203,7 +200,8 @@ struct dir_index {
 	unsigned long *callers; // [BITS_TO_LONGS(span)] the app ids a pair names
 	u32 *disp; // [1 << bucket_bits] displacement per bucket
 	struct dir_key *name_key; // [nent] the name's 128-bit key
-	const u8 **mask_ptr; // [nent] the stored mask bytes, one load from a hit
+	const u8 **mask_ptr; // [nent] into the mask pool, one load from a hit
+	u32 *mask_len; // [nent] the mask's length, which is the name's
 	u32 *name_hash; // [nent] full_name_hash(parent, name)
 	u32 *mask_hash; // [nent] full_name_hash(parent, mask)
 	struct rcu_head rcu;
@@ -233,14 +231,6 @@ struct dir_stage {
 };
 
 static struct dir_names __rcu *g_dir_names;
-/*
- * Replaced sets are kept, not freed: a walk that is past the fast hook can
- * still hold a pointer into one (nd->last.name), and the cold path reads it.
- * The module is pinned once the inline hook is installed, so this retention
- * ends with the boot; at teardown the whole chain is freed after a grace
- * period.
- */
-static struct dir_names *g_dir_retired;
 
 /*
  * The operations the filesystem itself uses for a protected parent. Every parent is on the same
@@ -472,30 +462,103 @@ static inline u64 dir_tail8(const u8 *name, u32 len)
 }
 
 /*
- * The set's publish-time mask table: mask_hash -> entry index + 1. It only has to
- * enumerate stored masks while the set is being laid out (the per-parent index
- * has its own perfect table), so open addressing sized above the name count is
- * enough; the query compares the stored bytes before believing the hash.
+ * The mask bytes every published set points at.
+ *
+ * The walk puts a pointer to one of these in nd->last.name, and the VFS can carry that pointer through
+ * lookup_slow(), which sleeps: no grace period covers the walk holding it. That is why these bytes cannot belong to
+ * the set they were published with. They live here instead, once per (hash, len), for as long as the module is
+ * loaded -- one small allocation each, so a pointer handed out never moves -- and the pool grows with the names this
+ * device has hidden, not with how often the policy changed. It is what lets a replaced set be released like any
+ * other RCU data.
  */
-static bool dir_mask_insert(struct dir_names *s, u32 idx)
+struct dir_mask_blob {
+	u64 key0; // the token it was made with: a new token makes a new mask
+	u64 key1;
+	u32 hash;
+	u32 len;
+	u32 live; // 1 = this slot holds a blob
+	u8 *bytes;
+};
+static struct dir_mask_blob *g_mask_tab;
+static u32 g_mask_tab_slots; // power of two
+static u32 g_mask_tab_n;
+static u32 g_mask_bytes; // what the pool holds, so a report can say
+static u32 g_mask_reused; // blobs a later set asked for again
+
+static u32 dir_mask_tab_pos(const struct dir_mask_blob *tab, u32 slots,
+			    u64 key0, u64 key1, u32 hash, u32 len)
 {
-	const struct dir_ent *e = &s->ent[idx];
-	const u32 slot_mask = (1u << s->mask_bits) - 1u;
-	u32 pos = dir_mix64(e->mask_hash) & slot_mask;
+	u32 pos = (u32)(dir_mix64(key0 ^ ((u64)hash << 32) ^ (u64)len)) &
+		  (slots - 1u);
+
+	while (tab[pos].live != 0u &&
+	       (tab[pos].key0 != key0 || tab[pos].key1 != key1 ||
+		tab[pos].hash != hash || tab[pos].len != len))
+		pos = (pos + 1u) & (slots - 1u);
+	return pos;
+}
+
+static int dir_mask_tab_grow(void)
+{
+	const u32 slots = g_mask_tab_slots != 0u ? g_mask_tab_slots * 2u : 64u;
+	struct dir_mask_blob *tab;
 	u32 i;
 
-	for (i = 0; i <= slot_mask; i++) {
-		const u32 cur = s->mask_slot[pos];
-
-		if (cur == 0u) {
-			s->mask_slot[pos] = idx + 1u;
-			return true;
-		}
-		if (cur == idx + 1u)
-			return true;
-		pos = (pos + 1u) & slot_mask;
+	if (slots > (1u << 21))
+		return -ENOMEM;
+	tab = kvzalloc((size_t)slots * sizeof(*tab), GFP_KERNEL);
+	if (tab == NULL)
+		return -ENOMEM;
+	for (i = 0; i < g_mask_tab_slots; i++) {
+		if (g_mask_tab[i].live == 0u)
+			continue;
+		tab[dir_mask_tab_pos(tab, slots, g_mask_tab[i].key0,
+				     g_mask_tab[i].key1, g_mask_tab[i].hash,
+				     g_mask_tab[i].len)] = g_mask_tab[i];
 	}
-	return false;
+	kvfree(g_mask_tab);
+	g_mask_tab = tab;
+	g_mask_tab_slots = slots;
+	return 0;
+}
+
+// The stored mask for this name, made once and kept for the module's life.
+static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
+			     const u8 **out)
+{
+	struct dir_mask_blob *blob;
+	u8 *bytes;
+	u32 pos;
+
+	if (g_mask_tab_slots != 0u) {
+		pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, set->key0,
+				       set->key1, hash, len);
+		if (g_mask_tab[pos].live != 0u) {
+			*out = g_mask_tab[pos].bytes;
+			g_mask_reused++;
+			return 0;
+		}
+	}
+	if ((g_mask_tab_n + 1u) * 2u > g_mask_tab_slots &&
+	    dir_mask_tab_grow() != 0)
+		return -ENOMEM;
+	bytes = kvzalloc(len, GFP_KERNEL);
+	if (bytes == NULL)
+		return -ENOMEM;
+	dir_mask_make(set->key_words, hash, len, bytes);
+	pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, set->key0,
+			       set->key1, hash, len);
+	blob = &g_mask_tab[pos];
+	blob->key0 = set->key0;
+	blob->key1 = set->key1;
+	blob->hash = hash;
+	blob->len = len;
+	blob->live = 1u;
+	blob->bytes = bytes;
+	g_mask_tab_n++;
+	g_mask_bytes += len;
+	*out = bytes;
+	return 0;
 }
 
 static u32 dir_pair_hash(u32 app, u64 hash, u32 len);
@@ -648,7 +711,7 @@ static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
 	 * table would answer with this entry, because the first entry a position
 	 * took is also the first the perfect table was given for that key.
 	 */
-	if (ix->mask_hash[e] != hash || ix->set->ent[e].len != len ||
+	if (ix->mask_hash[e] != hash || ix->mask_len[e] != len ||
 	    dir_head8(ix->mask_ptr[e], len) != head8 ||
 	    dir_tail8(ix->mask_ptr[e], len) != tail8)
 		return DIR_MASK_SLOT_MISS;
@@ -824,9 +887,16 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 	for (i = 0; i < nent; i++) {
 		const struct dir_ent *e = &set->ent[i];
 		const u8 *name = set->arena + e->name_off;
-		const u8 *mask = set->arena + e->mask_off;
+		const u8 *mask;
 		struct dir_key key;
 
+		/*
+		 * The same pool the set took its mask from, asked the same way: same (hash, len), same
+		 * blob, so the index and the set never disagree about what M is.
+		 */
+		if (dir_mask_pool_get(set, (u32)e->hash, e->len, &mask) != 0)
+			goto out;
+		ix->mask_len[i] = e->len;
 		ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);
 		ix->name_key[i] = dir_key_make(set->key0, set->key1,
 					       ix->name_hash[i], e->len,
@@ -1004,6 +1074,7 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		total += ptrs + 8u;
 		total += hashes + 8u;
 		total += hashes + 8u;
+		total += hashes + 8u;
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL)
 			return NULL;
@@ -1020,10 +1091,11 @@ static struct dir_index *dir_index_build(const struct dir_names *set,
 		p = DIR_ALIGN(p + keys);
 		ix->mask_ptr = (const u8 **)p;
 		p = DIR_ALIGN(p + ptrs);
+		ix->mask_len = (u32 *)p;
+		p = DIR_ALIGN(p + hashes);
 		ix->name_hash = (u32 *)p;
 		p = DIR_ALIGN(p + hashes);
 		ix->mask_hash = (u32 *)p;
-		ix->set = set;
 		ix->key0 = set->key0;
 		ix->key1 = set->key1;
 		ix->nent = nent;
@@ -1299,7 +1371,7 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 }
 
 // One allocation, one grace period: the arrays are laid out behind the header.
-static struct dir_names *dir_names_alloc(u32 pair_bits, u32 mask_bits)
+static struct dir_names *dir_names_alloc(u32 pair_bits)
 {
 	const u32 n = g_dir_stage_n;
 	const u32 ent_n = n + 1u; // entry 0 is readable even when n == 0
@@ -1307,15 +1379,11 @@ static struct dir_names *dir_names_alloc(u32 pair_bits, u32 mask_bits)
 	size_t total;
 	u8 *p;
 
-	/*
-	 * The names, one stored mask per distinct name, a zeroed TOSYA_NAME_MAX
-	 * tail, and the publish-time pair and mask tables.
-	 */
+	/* The names, a zeroed TOSYA_NAME_MAX tail, and the publish-time pair table. */
 	total = sizeof(*s) + 8u;
 	total += (size_t)ent_n * sizeof(struct dir_ent) + 8u;
 	total += (size_t)(1u << pair_bits) * sizeof(u32) + 8u;
-	total += (size_t)(1u << mask_bits) * sizeof(u32) + 8u;
-	total += 2u * (size_t)g_dir_stage_names_n + TOSYA_NAME_MAX + 8u;
+	total += (size_t)g_dir_stage_names_n + TOSYA_NAME_MAX + 8u;
 	s = kvzalloc(total, GFP_KERNEL);
 	if (s == NULL)
 		return NULL;
@@ -1324,11 +1392,8 @@ static struct dir_names *dir_names_alloc(u32 pair_bits, u32 mask_bits)
 	p = DIR_ALIGN(p + (size_t)ent_n * sizeof(struct dir_ent));
 	s->pair = (u32 *)p;
 	p = DIR_ALIGN(p + (size_t)(1u << pair_bits) * sizeof(u32));
-	s->mask_slot = (u32 *)p;
-	p = DIR_ALIGN(p + (size_t)(1u << mask_bits) * sizeof(u32));
 	s->arena = p;
 	s->pair_bits = pair_bits;
-	s->mask_bits = mask_bits;
 	s->arena_bytes = g_dir_stage_names_n;
 	if (g_dir_stage_names_n != 0)
 		memcpy(s->arena, g_dir_stage_names, g_dir_stage_names_n);
@@ -1350,7 +1415,7 @@ static bool dir_names_fill(struct dir_names *s)
 	const u32 names_bytes = g_dir_stage_names_n;
 	u32 bits = 4;
 	u32 *seen;
-	u32 i, nent = 0, mask_bytes = 0;
+	u32 i, nent = 0;
 	u32 key[4];
 
 	while ((1u << bits) < (n != 0 ? n * 2u : 1u) && bits < 20)
@@ -1359,6 +1424,10 @@ static bool dir_names_fill(struct dir_names *s)
 	if (seen == NULL)
 		return false;
 	tosya_token_get(key);
+	s->key_words[0] = key[0];
+	s->key_words[1] = key[1];
+	s->key_words[2] = key[2];
+	s->key_words[3] = key[3];
 	s->key0 = ((u64)key[0] << 32) | key[1];
 	s->key1 = ((u64)key[2] << 32) | key[3];
 
@@ -1385,27 +1454,24 @@ static bool dir_names_fill(struct dir_names *s)
 		}
 		if (e == 0) {
 			struct dir_ent *ent;
-			u8 *mask;
+			const u8 *mask;
 
 			e = ++nent;
 			ent = &s->ent[e - 1];
 			ent->hash = st->hash;
 			ent->len = st->len;
 			ent->name_off = st->off;
-			ent->mask_off = names_bytes + mask_bytes;
-			mask = s->arena + ent->mask_off;
 			/*
-			 * The mask is generated here, once, and stored: the walk
-			 * only reads it. Its hash is stored too, so neither the
-			 * hook nor the cold path recomputes anything.
+			 * The mask is made once, in the pool, and its hash is stored
+			 * here: the walk only reads the bytes and the word, and the
+			 * cold path does the same. The bytes outlive this set.
 			 */
-			dir_mask_make(key, st->hash, st->len, mask);
-			ent->mask_hash = dir_mask_hash(mask, st->len);
-			if (!dir_mask_insert(s, e - 1u)) {
+			if (dir_mask_pool_get(s, (u32)st->hash, st->len,
+					      &mask) != 0) {
 				kvfree(seen);
 				return false;
 			}
-			mask_bytes += st->len;
+			ent->mask_hash = dir_mask_hash(mask, st->len);
 			seen[pos] = e;
 		}
 		pos = dir_pair_hash(st->app, st->hash, st->len) & pair_mask;
@@ -1428,46 +1494,34 @@ static bool dir_names_fill(struct dir_names *s)
 	}
 	kvfree(seen);
 	s->nent = nent;
-	s->arena_bytes = names_bytes + mask_bytes;
+	s->arena_bytes = names_bytes;
 	return true;
 }
 
 static struct dir_names *dir_names_build(void)
 {
 	u32 pair_bits = 4;
-	u32 mask_bits = 4;
 
 	/*
-	 * At one eighth full, a pair is reachable in a handful of probes. The
-	 * table grows if the staged names, hashed with this boot's token, do not
-	 * fit that budget; a set that cannot be laid out is refused rather than
-	 * published with a name dir_hidden_probe() could not find.
+	 * Half full is enough now. The set's pair table is read only while a set is being published -- the query reads
+	 * the perfect table instead -- and an insertion that cannot find a slot in the table at all refuses the set,
+	 * so the load factor governs memory here, not the probe budget of a walk. This table stays in memory for as
+	 * long as the set is kept, so the difference is what every policy change costs: at one eighth full a set of
+	 * 585 pairs held 32 KB of pair table for a table nothing queries.
 	 */
 	while ((1u << pair_bits) <
-		       (g_dir_stage_n != 0 ? g_dir_stage_n * 8u : 1u) &&
+		       (g_dir_stage_n != 0 ? g_dir_stage_n * 2u : 1u) &&
 	       pair_bits < 20)
 		pair_bits++;
-	/*
-	 * The cold path's mask table is open-addressed; keeping it at most half
-	 * full means a probe always finds an empty slot, so insertion cannot fail
-	 * for lack of room.
-	 */
-	while ((1u << mask_bits) <
-		       (g_dir_stage_n != 0 ? g_dir_stage_n * 2u : 1u) &&
-	       mask_bits < 20)
-		mask_bits++;
-	while (pair_bits <= 20 && mask_bits <= 20) {
-		struct dir_names *s = dir_names_alloc(pair_bits, mask_bits);
+	while (pair_bits <= 20) {
+		struct dir_names *s = dir_names_alloc(pair_bits);
 
 		if (s == NULL)
 			return NULL;
 		if (dir_names_fill(s))
 			return s;
 		kvfree(s);
-		if (mask_bits < 20)
-			mask_bits++;
-		else
-			pair_bits++;
+		pair_bits++;
 	}
 	return NULL;
 }
@@ -1549,10 +1603,14 @@ static int dir_names_apply(void)
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, s);
 	dir_guards_index(s);
-	if (old != NULL) {
-		old->retired = g_dir_retired;
-		g_dir_retired = old;
-	}
+	/*
+	 * The replaced set holds nothing a walk can still be reading: the mask bytes are in the pool, the
+	 * name bytes were only read while this set was being laid out, and the index a walk uses points at
+	 * neither. One grace period is therefore all it takes, and the cost of a policy change stops being
+	 * permanent.
+	 */
+	if (old != NULL)
+		kvfree_rcu(old, rcu);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
 	dir_stage_reset();
@@ -1580,23 +1638,14 @@ static void dir_guard_remove_all(void)
 	old = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, NULL);
-	if (old != NULL) {
-		old->retired = g_dir_retired;
-		g_dir_retired = old;
-	}
+	if (old != NULL)
+		kvfree_rcu(old, rcu);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
 	/*
 	 * The fast walk enters under RCU, and the replaced lookup is kept out by
 	 * g_dir_sem, so one grace period after the count and the set are gone no
 	 * reader can still be inside a record.
-	 *
-	 * The sets themselves stay. A walk that has passed the fast hook can still
-	 * be on its way to the slow path with nd->last.name pointing into an arena,
-	 * and lookup_slow() sleeps there: no grace period covers a task that is not
-	 * in a read side. One boot's worth of names is what never reading a freed
-	 * name costs, and a protected parent pins the module, so a running device
-	 * does not reach this teardown at all.
 	 */
 	synchronize_rcu();
 	for (i = 0; i < n; i++) {
@@ -1616,6 +1665,19 @@ static void dir_guard_remove_all(void)
 		g_dir_guard[i] = NULL;
 	}
 	dir_stage_reset();
+	/*
+	 * The (caller, uid) pairs are read only while a stream is applied, and no stream arrives after the teardown
+	 * above; holding them past this point would be a leak in the one path that can reach it.
+	 */
+	kvfree(g_uid_pairs);
+	g_uid_pairs = NULL;
+	g_uid_pairs_n = 0;
+	/*
+	 * The mask pool stays. A walk that has not reached lookup_slow() yet is still holding a pointer into it, and
+	 * no grace period above covers a task that is asleep in d_alloc_parallel(); freeing the pool here would be
+	 * the one use-after-free this module could still cause. It is a few bytes per distinct name, once, and a
+	 * protected parent pins the module, so a device does not reach this teardown at all.
+	 */
 	if (g_dir_pinned) {
 		module_put(THIS_MODULE);
 		g_dir_pinned = false;
