@@ -183,6 +183,7 @@ static void module_put(struct module *m)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
+#define pr_info(...) ((void)0)
 #define rcu_dereference(p) (p)
 #define rcu_assign_pointer(p, v) ((p) = (v))
 #define rcu_dereference_protected(p, c) ((void)(c), (p))
@@ -2459,9 +2460,16 @@ static void scenario_leak(void)
 	 * bytes are what a walk that has not reached lookup_slow() yet may still be pointing at, so they end with
 	 * the boot rather than with a set.
 	 */
-	printf("csv,leak,pool,blobs=%u,live=%ld\n", g_mask_tab_n, g_alloc_live);
-	CHECK(g_alloc_live == 1 + (long)g_mask_tab_n,
-	      "the teardown returns every set and index; what stays is the mask pool");
+	printf("csv,leak,pool,blobs=%u,live=%ld,handed=%u\n", g_mask_tab_n,
+	       g_alloc_live, g_mask_handed);
+	/*
+	 * Nothing was handed out here -- this scenario only publishes -- so the pool goes back too and the teardown
+	 * leaves nothing. The lifecycle scenario is the other side of that rule: it walks first, and the bytes a walk
+	 * was given are the ones that stay.
+	 */
+	CHECK(g_alloc_live ==
+		      (g_mask_handed == 0u ? 0 : 1 + (long)g_mask_tab_n),
+	      "the teardown returns every set and index, and the pool when no walk was given one");
 }
 
 /*

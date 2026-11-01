@@ -484,16 +484,15 @@ static u32 g_mask_tab_slots; // power of two
 static u32 g_mask_tab_n;
 static u32 g_mask_bytes; // what the pool holds, so a report can say
 static u32 g_mask_reused; // blobs a later set asked for again
+static u32 g_mask_handed; // walks that were given a mask pointer
 
 static u32 dir_mask_tab_pos(const struct dir_mask_blob *tab, u32 slots,
-			    u64 key0, u64 key1, u32 hash, u32 len)
+			    u32 hash, u32 len)
 {
-	u32 pos = (u32)(dir_mix64(key0 ^ ((u64)hash << 32) ^ (u64)len)) &
-		  (slots - 1u);
+	u32 pos = (u32)(dir_mix64(((u64)hash << 32) ^ (u64)len)) & (slots - 1u);
 
 	while (tab[pos].live != 0u &&
-	       (tab[pos].key0 != key0 || tab[pos].key1 != key1 ||
-		tab[pos].hash != hash || tab[pos].len != len))
+	       (tab[pos].hash != hash || tab[pos].len != len))
 		pos = (pos + 1u) & (slots - 1u);
 	return pos;
 }
@@ -512,8 +511,7 @@ static int dir_mask_tab_grow(void)
 	for (i = 0; i < g_mask_tab_slots; i++) {
 		if (g_mask_tab[i].live == 0u)
 			continue;
-		tab[dir_mask_tab_pos(tab, slots, g_mask_tab[i].key0,
-				     g_mask_tab[i].key1, g_mask_tab[i].hash,
+		tab[dir_mask_tab_pos(tab, slots, g_mask_tab[i].hash,
 				     g_mask_tab[i].len)] = g_mask_tab[i];
 	}
 	kvfree(g_mask_tab);
@@ -531,8 +529,7 @@ static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
 	u32 pos;
 
 	if (g_mask_tab_slots != 0u) {
-		pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, set->key0,
-				       set->key1, hash, len);
+		pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, hash, len);
 		if (g_mask_tab[pos].live != 0u) {
 			*out = g_mask_tab[pos].bytes;
 			g_mask_reused++;
@@ -546,11 +543,8 @@ static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
 	if (bytes == NULL)
 		return -ENOMEM;
 	dir_mask_make(set->key_words, hash, len, bytes);
-	pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, set->key0,
-			       set->key1, hash, len);
+	pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, hash, len);
 	blob = &g_mask_tab[pos];
-	blob->key0 = set->key0;
-	blob->key1 = set->key1;
 	blob->hash = hash;
 	blob->len = len;
 	blob->live = 1u;
@@ -1200,6 +1194,12 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 	if (hit) {
 		*mask_bytes = ix->mask_ptr[idx];
 		*mask_hash = ix->mask_hash[idx];
+		/*
+		 * A pointer into the pool has now escaped into a nameidata, and the VFS may carry it through
+		 * lookup_slow() (d_alloc_parallel() copies it into a dentry, and sleeps waiting for one). This is
+		 * the one fact that decides whether the pool can be given back at teardown.
+		 */
+		g_mask_handed++;
 	}
 	rcu_read_unlock();
 	return hit != 0u;
@@ -1673,11 +1673,26 @@ static void dir_guard_remove_all(void)
 	g_uid_pairs = NULL;
 	g_uid_pairs_n = 0;
 	/*
-	 * The mask pool stays. A walk that has not reached lookup_slow() yet is still holding a pointer into it, and
-	 * no grace period above covers a task that is asleep in d_alloc_parallel(); freeing the pool here would be
-	 * the one use-after-free this module could still cause. It is a few bytes per distinct name, once, and a
-	 * protected parent pins the module, so a device does not reach this teardown at all.
+	 * The mask pool goes back only when no walk was ever handed a pointer into it: with one outstanding, a task
+	 * may be asleep in d_alloc_parallel() with nd->last.name pointing here, and no grace period covers that. A
+	 * device never reaches this teardown -- a protected parent keeps the module pinned -- and if one ever does
+	 * with walks outstanding, the pool is a few bytes per name and is reported rather than freed under a reader.
 	 */
+	if (g_mask_handed == 0u) {
+		u32 i;
+
+		for (i = 0; i < g_mask_tab_slots; i++)
+			if (g_mask_tab[i].live != 0u)
+				kvfree(g_mask_tab[i].bytes);
+		kvfree(g_mask_tab);
+		g_mask_tab = NULL;
+		g_mask_tab_slots = 0u;
+		g_mask_tab_n = 0u;
+		g_mask_bytes = 0u;
+	} else {
+		pr_info("tosya: %u mask name(s), %u byte(s), kept: a walk may still read them\n",
+			g_mask_tab_n, g_mask_bytes);
+	}
 	if (g_dir_pinned) {
 		module_put(THIS_MODULE);
 		g_dir_pinned = false;

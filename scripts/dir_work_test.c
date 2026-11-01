@@ -182,6 +182,7 @@ static void module_put(struct module *m)
 		g_w.ordered++; \
 		(x) = (v);     \
 	} while (0)
+#define pr_info(...) ((void)0)
 #define smp_load_acquire(p) (g_w.ordered++, *(p))
 #define smp_store_release(p, v) \
 	do {                    \
