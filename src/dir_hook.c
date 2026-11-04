@@ -521,8 +521,18 @@ static int dir_mask_tab_grow(void)
 }
 
 // The stored mask for this name, made once and kept for the module's life.
+static int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
+				   const u8 **out);
+
+/* The same pool, asked with the token a set carries: the token decides the bytes of a mask, not its identity. */
 static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
 			     const u8 **out)
+{
+	return dir_mask_pool_get_words(set->key_words, hash, len, out);
+}
+
+static int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
+				   const u8 **out)
 {
 	struct dir_mask_blob *blob;
 	u8 *bytes;
@@ -542,7 +552,7 @@ static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
 	bytes = kvzalloc(len, GFP_KERNEL);
 	if (bytes == NULL)
 		return -ENOMEM;
-	dir_mask_make(set->key_words, hash, len, bytes);
+	dir_mask_make(key, hash, len, bytes);
 	pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, hash, len);
 	blob = &g_mask_tab[pos];
 	blob->hash = hash;
@@ -1918,6 +1928,33 @@ void tosya_dir_uid_pairs(const u32 *pairs, u32 words)
 	g_uid_pairs_n = copy != NULL ? words : 0u;
 }
 
+/*
+ * The masks a stream will need, made before the publication lock is taken.
+ *
+ * A mask is one small allocation per distinct name, and it used to be made inside the write side of g_dir_sem --
+ * which is also the lock every lookup into a protected parent takes for its read side. An allocation there can wait
+ * on reclaim, reclaim can touch the filesystem, and a lookup it makes into a protected directory then waits for a
+ * read side the writer is holding: a stall that looks like a freeze. Made here, with no lock held, the locked side is
+ * left with the layout and the stores.
+ *
+ * A blob is keyed by the name's hash and length, so asking twice for one costs a probe.
+ */
+static void dir_mask_pool_prepare(void)
+{
+	u32 key[4];
+	u32 i;
+
+	if (g_dir_stage_n == 0u)
+		return;
+	tosya_token_get(key);
+	for (i = 0; i < g_dir_stage_n; i++) {
+		const struct dir_stage *st = &g_dir_stage[i];
+		const u8 *made;
+
+		(void)dir_mask_pool_get_words(key, st->hash, st->len, &made);
+	}
+}
+
 int tosya_dir_names_apply(void)
 {
 	/*
@@ -1928,6 +1965,7 @@ int tosya_dir_names_apply(void)
 	 */
 	tosya_dir_refresh();
 	dir_stage_uid_names();
+	dir_mask_pool_prepare();
 	return dir_names_apply();
 }
 

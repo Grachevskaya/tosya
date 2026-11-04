@@ -37,8 +37,16 @@ ko=build/ko/${kmi}_arm64_tosya.ko
 mkdir -p "$root/root"
 "$cc" -static -O1 -g -std=gnu2x -o "$root/root/init" scripts/qemu/init.c
 cp "$ko" "$root/root/tosya.ko"
+# The device loads the module through lkmloader; the harness does the same when it is given one.
+if [ -n "${TOSYA_QEMU_LOADER:-}" ]; then
+  cp -f "$TOSYA_QEMU_LOADER" "$root/root/lkmloader"
+fi
 ( cd "$root/root" && find . | cpio -o -H newc --quiet > "../initramfs.cpio" )
+if [ -n "${TOSYA_QEMU_IMAGE:-}" ]; then
+  cp -f "$TOSYA_QEMU_IMAGE" "$root/Image"
+else
 "$objcopy" -O binary "$ddk/kdir/$kmi/vmlinux" "$root/Image"
+fi
 
 img=$root/apks.img
 if [ ! -f "$img" ]; then

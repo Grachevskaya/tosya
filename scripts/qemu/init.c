@@ -425,9 +425,35 @@ static void *worker(void *arg)
 
 static void load(const char *path)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	int rc;
+	int fd, rc;
 
+	/*
+	 * The module is loaded the way the device loads it when a loader is present: through the module's own
+	 * lkmloader, which resolves the symbols this kernel does not export before the module is asked for
+	 * them. A bare finit_module is what a kernel with every symbol exported needs, and it is the fallback.
+	 */
+	if (access("/lkmloader", X_OK) == 0) {
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			execl("/lkmloader", "lkmloader", path, (char *)NULL);
+			printf("init: exec lkmloader: %s\n", strerror(errno));
+			_exit(127);
+		}
+		if (pid > 0) {
+			int status = 0;
+
+			waitpid(pid, &status, 0);
+			printf("init: lkmloader -> exit %d (%s)\n",
+			       WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+			       WIFEXITED(status) && WEXITSTATUS(status) == 0 ?
+				       "loaded" :
+				       "failed");
+			return;
+		}
+	}
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		printf("init: open %s: %s\n", path, strerror(errno));
 		return;
