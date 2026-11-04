@@ -211,12 +211,13 @@ struct dir_index {
  * One protected parent: the inode, the dentry the cache is asked through, the
  * table it had, and its index of the published set. The numbers are the record's
  * identity in a report; a lookup finds it by its inode, after one pointer compare
- * against g_dir_iop.
+ * against the copy its filesystem was given.
  */
 struct dir_guard {
 	struct inode *inode;
 	struct dentry *dentry;
 	const struct inode_operations *orig;
+	const struct inode_operations *iop; // the copy this parent points at
 	u64 ino;
 	dev_t dev;
 	struct dir_index __rcu *idx; // this parent's index of the published set
@@ -233,22 +234,23 @@ struct dir_stage {
 static struct dir_names __rcu *g_dir_names;
 
 /*
- * The operations the filesystem itself uses for a protected parent. Every parent is on the same
- * filesystem, so one copy answers for the walk of a record that is no longer in the table -- and an
- * answer is what the caller needs: a lookup that reports "no such file" because this module lost track
- * of a directory would take the directory away from every process on the device.
+ * The operations a protected inode answers with: its own filesystem's table with ->lookup replaced.
+ *
+ * One copy per filesystem, and the copies are one array, because a walk's first test has to stay one
+ * comparison: an inode is ours when its table is inside this array. The array is what a per-filesystem
+ * copy needs and what a single shared copy cannot do -- the parents are not all on one filesystem. On
+ * this device /data/user/<u> is on the data filesystem and the cgroup trees are kernfs; giving a kernfs
+ * directory the data filesystem's table would leave every other operation in it -- mkdir, rmdir,
+ * setattr, permission -- pointing at functions that expect an ext4 inode, and a started process touches
+ * exactly those when it is put into a cgroup.
+ *
+ * Each copy keeps the table it was made from, so the filesystem's own lookup is still the one that
+ * answers, including for a record that is no longer in the table.
  */
-static const struct inode_operations *g_dir_fallback;
-/*
- * The one table every protected inode points at: the first registered parent's table with ->lookup
- * replaced, copied once and never written again. A walk's first test is therefore one load and one
- * compare against this address -- no inode scan, no inode number, no second load -- and only an inode
- * that passed it has its record looked up. The rest of the table stays the filesystem's, which is what
- * the first parent's is: every protected parent is on the same filesystem. Each record keeps its own
- * ->orig, so the filesystem's own lookup is still the one each parent's names are answered by, and
- * unloading puts each inode's own table back.
- */
-static struct inode_operations g_dir_iop;
+static struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
+static const struct inode_operations *g_dir_iop_orig[TOSYA_DIR_MAX];
+static struct super_block *g_dir_iop_sb[TOSYA_DIR_MAX];
+static u32 g_dir_fs;
 static struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
 static u32 g_dir_guards;
 /*
@@ -567,6 +569,8 @@ static int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
 
 static u32 dir_pair_hash(u32 app, u64 hash, u32 len);
 static struct dir_guard *dir_guard_of(struct inode *dir);
+static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
+				   unsigned int flags);
 
 /* The hash the VFS gives this name under this parent: the value nd->last.hash carries. */
 static u32 dir_vfs_hash(const struct dentry *parent, const u8 *name, u32 len)
@@ -1221,11 +1225,51 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
  * parent that was never registered leaves here -- the record scan below is only reached
  * by an inode that is one of ours, and a walk of any other directory costs one compare.
  */
+/* Whether this table is one of the copies this module installs: one range check on a contiguous array. */
+static inline bool dir_iop_is_ours(const struct inode_operations *iop)
+{
+	return iop >= &g_dir_iop[0] && iop < &g_dir_iop[g_dir_fs];
+}
+
+/* The filesystem table a copy was made from, for the answer a walk gets when its record is gone. */
+static inline const struct inode_operations *
+dir_iop_original(const struct inode_operations *iop)
+{
+	if (!dir_iop_is_ours(iop))
+		return NULL;
+	return READ_ONCE(g_dir_iop_orig[iop - &g_dir_iop[0]]);
+}
+
+/*
+ * The copy for this filesystem, made the first time a parent on it is registered. Two parents on one
+ * filesystem share it, which is what keeps the walk's test a comparison against an address inside the
+ * array rather than a per-inode scan; parents on different filesystems get different copies, which is
+ * what keeps every operation but ->lookup the one their own filesystem wrote.
+ */
+static const struct inode_operations *
+dir_iop_for(struct super_block *sb, const struct inode_operations *orig)
+{
+	u32 i;
+
+	for (i = 0; i < g_dir_fs; i++) {
+		if (READ_ONCE(g_dir_iop_sb[i]) == sb)
+			return &g_dir_iop[i];
+	}
+	if (g_dir_fs >= TOSYA_DIR_MAX)
+		return NULL;
+	g_dir_iop[g_dir_fs] = *orig;
+	g_dir_iop[g_dir_fs].lookup = tosya_lookup;
+	WRITE_ONCE(g_dir_iop_orig[g_dir_fs], orig);
+	WRITE_ONCE(g_dir_iop_sb[g_dir_fs], sb);
+	smp_store_release(&g_dir_fs, g_dir_fs + 1u);
+	return &g_dir_iop[g_dir_fs - 1u];
+}
+
 static struct dir_guard *dir_guard_of(struct inode *dir)
 {
 	u32 i, n;
 
-	if (dir == NULL || READ_ONCE(dir->i_op) != &g_dir_iop)
+	if (dir == NULL || !dir_iop_is_ours(READ_ONCE(dir->i_op)))
 		return NULL;
 	n = smp_load_acquire(&g_dir_guards);
 	for (i = 0; i < n; i++) {
@@ -1270,7 +1314,7 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 		 * way it would have been before this module registered the directory.
 		 */
 		const struct inode_operations *fallback =
-			READ_ONCE(g_dir_fallback);
+			dir_iop_original(READ_ONCE(dir->i_op));
 
 		up_read(&g_dir_sem);
 		if (fallback != NULL && fallback->lookup != NULL)
@@ -1325,6 +1369,7 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 {
 	const struct inode_operations *orig;
+	const struct inode_operations *iop;
 	struct dir_guard *g;
 	u32 i, n;
 
@@ -1333,16 +1378,9 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	orig = READ_ONCE(inode->i_op);
 	if (orig == NULL || orig->lookup == NULL)
 		return -EOPNOTSUPP;
-	if (g_dir_fallback == NULL) {
-		/*
-		 * The first registration makes the one copy every protected inode
-		 * will point at -- a parent is on the same filesystem as the first
-		 * one -- and arms the answer for a record that is no longer there.
-		 */
-		g_dir_iop = *orig;
-		g_dir_iop.lookup = tosya_lookup;
-		smp_store_release(&g_dir_fallback, orig);
-	}
+	iop = dir_iop_for(inode->i_sb, orig);
+	if (iop == NULL)
+		return -ENOSPC;
 	n = smp_load_acquire(&g_dir_guards);
 	for (i = 0; i < n; i++) {
 		g = READ_ONCE(g_dir_guard[i]);
@@ -1368,6 +1406,7 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	}
 	g->dentry = dget(dentry);
 	g->orig = orig;
+	g->iop = iop;
 	g->dev = inode->i_sb->s_dev;
 	g->ino = inode->i_ino;
 	/*
@@ -1376,7 +1415,7 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	 */
 	WRITE_ONCE(g_dir_guard[n], g);
 	smp_store_release(&g_dir_guards, n + 1u);
-	WRITE_ONCE(inode->i_op, &g_dir_iop);
+	WRITE_ONCE(inode->i_op, iop);
 	return 0;
 }
 
@@ -1642,7 +1681,7 @@ static void dir_guard_remove_all(void)
 
 		if (g == NULL)
 			continue;
-		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == &g_dir_iop)
+		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == g->iop)
 			WRITE_ONCE(g->inode->i_op, g->orig);
 	}
 	old = rcu_dereference_protected(g_dir_names,

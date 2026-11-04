@@ -2107,7 +2107,7 @@ static void scenario_second_dentry(void)
 	memset(&alias_op, 0, sizeof(alias_op));
 	alias_op.lookup = orig_lookup;
 	/* dir_guard_of() also wants i_op to be the module's one table. */
-	g_parent[PARENT].i_op = &g_dir_iop;
+	g_parent[PARENT].i_op = &g_dir_iop[0];
 	(void)alias_op;
 	w = walk_at(0, (const u8 *)"com.hidden.one", 14, 123, 0);
 	/* walk_at() hashes with the registered dentry; do it by hand for the alias. */
@@ -2383,18 +2383,24 @@ static void scenario_shared_iop(void)
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
-	printf("csv,iop,parent0=%p,parent1=%p,table=%p,lookup_is_tosya=%u,from_first=%u\n",
+	printf("csv,iop,parent0=%p,parent1=%p,tables=%u,lookup_is_tosya=%u,from_first=%u\n",
 	       (const void *)g_parent[0].i_op, (const void *)g_parent[1].i_op,
-	       (const void *)&g_dir_iop, g_dir_iop.lookup == tosya_lookup,
-	       g_dir_iop.magic == g_orig[0].magic);
+	       g_dir_fs, g_dir_iop[0].lookup == tosya_lookup,
+	       g_dir_iop[0].magic == g_orig[0].magic);
+	/*
+	 * The parents in this harness are on one superblock, so they share one copy; the copy is the module's own,
+	 * its lookup is the replaced one, and it was made from that filesystem's table rather than from a template.
+	 * A parent on another filesystem gets its own copy -- that is what keeps a kernfs directory from answering
+	 * with the data filesystem's operations.
+	 */
 	CHECK(g_parent[0].i_op == g_parent[1].i_op,
-	      "two registered parents are the same table");
-	CHECK(g_parent[0].i_op == &g_dir_iop,
-	      "and it is the module's one table");
-	CHECK(g_dir_iop.lookup == tosya_lookup,
+	      "two parents on one filesystem share one table");
+	CHECK(g_parent[0].i_op == &g_dir_iop[0],
+	      "and it is the module's own copy");
+	CHECK(g_dir_iop[0].lookup == tosya_lookup,
 	      "whose lookup is the replaced one");
-	CHECK(g_dir_iop.magic == g_orig[0].magic,
-	      "made from the first parent's table, not a template");
+	CHECK(g_dir_iop[0].magic == g_orig[0].magic,
+	      "made from that filesystem's table, not a template");
 	for (i = 0; i < NPARENT; i++)
 		CHECK(g_parent[i].i_op != &g_orig[i],
 		      "no inode keeps a table of its own while registered");
