@@ -114,28 +114,21 @@ static void sort_pairs(struct apply_pair *a, u32 n)
 	}
 }
 /*
- * Read the uid hash formula out of find_user()'s own code: __uidhashfn
- * (((uid >> bits) + uid) & (SZ - 1)) or hash_32 (uid * 0x61c88647 >> (32 -
- * bits)).
+ * Read the uid hash formula out of find_user()'s own code: __uidhashfn,
+ * (((uid >> bits) + uid) & (SZ - 1)), which is the only form kernel/user.c has
+ * ever carried. The multiplicative hash_32 is not modelled: hash.h deprecated
+ * it and no release ever built a uidhash out of it, so a scan for its constant
+ * could only ever match something that is not the uid hash.
  */
-#define UID_HASH_BASE 0x40000000u
-#define UID_HASH_GOLDEN 0x61c88647u
-
 struct uid_hash {
 	u8 bits;
-	u8 shift;
-	bool multiply;
 };
 
 // Assumed until detect_uid_hash() says otherwise; logged either way.
-static struct uid_hash g_hash = { .bits = 7, .shift = 25, .multiply = false };
+static struct uid_hash g_hash = { .bits = 7 };
 
 static u32 uid_hash_apply(const struct uid_hash *h, u32 uid)
 {
-	if (h->multiply)
-		// hash_32 truncates the product before extracting its high bits.
-		return (u32)(uid * UID_HASH_GOLDEN) >> h->shift;
-
 	return ((uid >> h->bits) + uid) & ((1u << h->bits) - 1);
 }
 
@@ -145,12 +138,9 @@ static bool uid_hash_bits_ok(u32 bits)
 }
 
 /*
- * Scan find_user() for one of the two instruction patterns. aarch64:
- *   lsr wA, wB, #BITS UBFM 32-bit with imms = 31
- *   add wC, w?, w?                     one operand is wA
- *   movz wD, #0x8647
- *   movk wD, #0x61c8, lsl #16
- *   lsr wD, wD, #32-BITS
+ * Scan find_user() for the instruction the formula is built from. aarch64:
+ *   add wA, wN, wN, lsr #BITS      (Rn == Rm, shift = LSR)
+ *   and wA, wA, #(SZ-1)
  */
 static bool detect_uid_hash(struct uid_hash *out)
 {
@@ -171,61 +161,7 @@ static bool detect_uid_hash(struct uid_hash *out)
 
 			if (uid_hash_bits_ok(bits)) {
 				out->bits = (u8)bits;
-				out->shift = (u8)(32 - bits);
-				out->multiply = false;
 				return true;
-			}
-		}
-
-		// movz wD, #0x8647
-		if ((w0 & 0xFF800000u) != 0x52800000u ||
-		    ((w0 >> 5) & 0xFFFFu) != 0x8647u ||
-		    ((w0 >> 21) & 0x3u) != 0u)
-			continue;
-
-		/*
-     * hash_32: movz #0x8647 ... movk #0x61c8, lsl #16 ... umull / mul ...
-     *          lsr #(32 - BITS)   or ubfx #(32 - BITS), #32
-     *
-     * The two halves of the constant can be separated by a BTI/hint
-     * (clang 14 inserts one), and the bucket extraction can be a UBFX
-     * when the result also feeds the array index.
-     */
-		{
-			u32 j, m;
-
-			for (j = 1; j < 6; j++) {
-				u32 wj = READ_ONCE(code[i + j]);
-
-				if ((wj & 0xFF800000u) != 0x72800000u ||
-				    ((wj >> 5) & 0xFFFFu) != 0x61c8u ||
-				    ((wj >> 21) & 0x3u) != 1u)
-					continue;
-
-				for (m = j + 1; m < j + 10; m++) {
-					u32 wk = READ_ONCE(code[i + m]);
-					u32 lsb, imms;
-
-					if (!((wk & 0xFFC00000u) ==
-						      0x53000000u ||
-					      (wk & 0xFFC00000u) ==
-						      0xD3400000u))
-						continue;
-					lsb = (wk >> 16) & 0x3Fu;
-					imms = (wk >> 10) & 0x3Fu;
-					// lsr (32/64-bit) or ubfx covering the whole word
-					if (imms != 31u && imms != 63u &&
-					    imms != (lsb + 31u))
-						continue;
-					if (lsb < 24 || lsb > 29 ||
-					    !uid_hash_bits_ok(32 - lsb))
-						continue;
-					out->bits = (u8)(32 - lsb);
-					out->shift = (u8)lsb;
-					out->multiply = true;
-					return true;
-				}
-				break; // constant found, its high half is unique
 			}
 		}
 	}
@@ -652,11 +588,7 @@ void policy_apply(const u32 *pairs, u32 npairs)
 
 		if (detect_uid_hash(&h))
 			g_hash = h;
-		pr_info("tosya: uid hash = %s bits=%u\n",
-			g_hash.multiply ? "hash_32" : "__uidhashfn",
-			g_hash.bits);
-		if (g_hash.multiply)
-			pr_warn("tosya: this kernel hashes uids in a form this module does not model; targets are still hidden, but a hidden lookup will not share a bucket with an absent uid\n");
+		pr_info("tosya: uid hash __uidhashfn, bits=%u\n", g_hash.bits);
 	}
 
 	sort_pairs(tmp, n);
@@ -778,14 +710,10 @@ static u32 policy_hash(u32 caller, u32 target, u32 shift)
 	return hash_line(((u64)target << 32) | caller, shift);
 }
 
-// the kernel's uid hash, branch-free for both detected variants
-static u32 policy_bucket(u32 target, u32 bits, u32 multiply)
+// the kernel's uid hash
+static u32 policy_bucket(u32 target, u32 bits)
 {
-	u32 hfn = ((target >> bits) + target) & ((1u << bits) - 1);
-	u32 h32 = (u32)(target * UID_HASH_GOLDEN) >> (32 - bits);
-	u32 sel = (u32)0 - multiply;
-
-	return (hfn & ~sel) | (h32 & sel);
+	return ((target >> bits) + target) & ((1u << bits) - 1);
 }
 
 /*
@@ -796,14 +724,13 @@ static u32 policy_bucket(u32 target, u32 bits, u32 multiply)
  */
 static u32 policy_subslot(u32 target)
 {
-	return policy_bucket(target, g_hash.bits, (u32)g_hash.multiply) &
-	       (POLICY_WAY - 1);
+	return policy_bucket(target, g_hash.bits) & (POLICY_WAY - 1);
 }
 
 // the line the kernel's bucket lookup touches for this uid
 static u32 policy_index_mirror(u32 target)
 {
-	return policy_bucket(target, g_hash.bits, (u32)g_hash.multiply) >> 3;
+	return policy_bucket(target, g_hash.bits) >> 3;
 }
 
 static u32 policy_index_own(u32 target, u32 shift)
@@ -906,7 +833,7 @@ noinline u32 policy_lookup_slow(uid_t target, u32 app)
    * give the starting slot, so the hot path hashes the target once instead of
    * twice.
    */
-	h = policy_bucket(t, g_hash.bits, (u32)g_hash.multiply);
+	h = policy_bucket(t, g_hash.bits);
 	sub = h & (POLICY_WAY - 1);
 	{
 		u32 mir = h >> 3, own = policy_index_own(t, p->shift),

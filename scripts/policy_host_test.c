@@ -154,9 +154,7 @@ static void repl_table_check(void)
 	u32 i, t, bad = 0;
 
 	for (t = 0; t < sizeof(widths) / sizeof(widths[0]); t++) {
-		struct uid_hash h = { .bits = (u8)widths[t],
-				      .shift = (u8)(32 - widths[t]),
-				      .multiply = false };
+		struct uid_hash h = { .bits = (u8)widths[t] };
 		u32 seen[256] = { 0 };
 
 		g_hash = h;
@@ -178,16 +176,6 @@ static void repl_table_check(void)
 				break;
 			}
 	}
-
-	g_hash.multiply = true;
-	for (i = 0; i < 64; i++) {
-		const u32 r = make_replace(POLICY_APP_ID_MIN + i * 137u);
-
-		if (r < POLICY_REPL_BASE ||
-		    r >= POLICY_REPL_BASE + POLICY_REPL_MAX)
-			bad++;
-	}
-	g_hash.multiply = false;
 
 	if (bad) {
 		fprintf(stderr, "repl: %u bad entr(ies)\n", bad);
