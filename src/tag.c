@@ -105,13 +105,13 @@ void tosya_tag_prime(void)
 			if (!cred)
 				continue;
 			id = (u32)__kuid_val(cred->fsuid) % 100000u;
-			if (id >= TOSYA_APP_MIN && id < TOSYA_ISOLATED_START) {
+			if (id >= TOSYA_APP_MIN && id < TOSYA_DOMAIN_END) {
 				if (tosya_ti_tag(thread) == 0) {
 					tosya_ti_flags_rmw(
 						thread, TOSYA_TAG_CLEAR,
-						TOSYA_TAG_SET(id -
-							      TOSYA_APP_MIN +
-							      1u));
+						TOSYA_TAG_SET(
+							id % TOSYA_APP_SPAN +
+							1u));
 					primed++;
 				}
 			}
@@ -151,8 +151,8 @@ void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid)
 
 	if ((old_uid % 100000u) < TOSYA_APP_MIN &&
 	    (new_uid % 100000u) >= TOSYA_APP_MIN &&
-	    (new_uid % 100000u) < TOSYA_ISOLATED_START) {
-		const u32 app = (new_uid % 100000u) - TOSYA_APP_MIN;
+	    (new_uid % 100000u) < TOSYA_DOMAIN_END) {
+		const u32 app = (new_uid % 100000u) % TOSYA_APP_SPAN;
 
 		if (app < TOSYA_APP_SPAN)
 			pr_info("tosya: app birth uid %u -> app %u\n", new_uid,
@@ -177,10 +177,10 @@ void tosya_tag_adopt(u32 old_uid, u32 new_uid)
 	if ((old_uid % 100000u) >= TOSYA_APP_MIN)
 		return;
 	if ((new_uid % 100000u) < TOSYA_APP_MIN ||
-	    (new_uid % 100000u) >= TOSYA_ISOLATED_START)
+	    (new_uid % 100000u) >= TOSYA_DOMAIN_END)
 		return;
 
-	app = (new_uid % 100000u) - TOSYA_APP_MIN;
+	app = (new_uid % 100000u) % TOSYA_APP_SPAN;
 	if (app >= TOSYA_APP_SPAN)
 		return;
 	tosya_ti_flags_rmw(current, TOSYA_TAG_CLEAR, TOSYA_TAG_SET(app + 1u));

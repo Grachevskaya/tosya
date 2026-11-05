@@ -109,6 +109,32 @@ static void check_tag_path(void)
 		g_fail = 1;
 	}
 
+	/* The two other ranges the framework derives from an app uid: an sdk
+	 * sandbox process (20000..29999) and a private compute core process
+	 * (30000..39999) belong to the app whose id sits one or two spans below. */
+	fake_current.thread_info.flags = 0;
+	tosya_tag_adopt(0, 20042);
+	tag = tosya_tag_app();
+	if (tag != 43) {
+		printf("%-22s tag=%u want 43\n", "tag: sdk sandbox uid", tag);
+		g_fail = 1;
+	}
+	fake_current.thread_info.flags = 0;
+	tosya_tag_adopt(0, 30042);
+	tag = tosya_tag_app();
+	if (tag != 43) {
+		printf("%-22s tag=%u want 43\n", "tag: pcc uid", tag);
+		g_fail = 1;
+	}
+	/* 40000 is past every range that stands for an app. */
+	fake_current.thread_info.flags = 0;
+	tosya_tag_adopt(0, 40042);
+	if (tosya_tag_app() != 0) {
+		printf("%-22s tagged as an app\n",
+		       "tag: replacement uid range");
+		g_fail = 1;
+	}
+
 	policy_apply(wild, 1);
 	fake_current.thread_info.flags = 0;
 	tosya_tag_adopt(0, 10376);

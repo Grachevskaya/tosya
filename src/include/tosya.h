@@ -84,13 +84,15 @@ static inline bool tosya_package_name_ok(const u8 *name, u32 len)
  * as cheaply as any ordinary uid that does not exist. The window is low for the second
  * one: on a device, getpriority(PRIO_USER, x) costs about 10 ns more to answer for
  * x = 0x40000000 than for x = 10500, and that difference is exactly the timing signal
- * between "hidden" and "no such uid" that uidbench measures. 20001..24096 (the window
- * is POLICY_REPL_MAX wide) is not inside any uid range Android hands out -- apps are
- * 10000..19999 per user, isolated children 90000..98999 -- so make_replace() can take
- * its candidate arithmetically for the hash the kernel uses (make_replace() in policy.c)
- * and never has to ask the kernel whether one is free.
+ * between "hidden" and "no such uid" that uidbench measures. 40001..44096 (the window
+ * is POLICY_REPL_MAX wide) is not inside any uid range Android hands out: apps are
+ * 10000..19999 per user, sdk sandbox processes 20000..29999, private compute core
+ * processes 30000..39999 and isolated children 90000..98999, while 40000..49999 carries
+ * only gids (AID_EXT_CACHE_GID_*). So make_replace() can take its candidate
+ * arithmetically for the hash the kernel uses (make_replace() in policy.c) and never has
+ * to ask the kernel whether one is free.
  */
-#define POLICY_REPL_BASE 20001u
+#define POLICY_REPL_BASE 40001u
 #define POLICY_REPL_MAX (1u << POLICY_REPL_BITS)
 #define POLICY_ID_NONE 0xffffffffu
 // app uids: 10000 + appid + user * 100000
@@ -148,6 +150,16 @@ u32 policy_lookup_as(uid_t caller, uid_t target);
 #define TOSYA_TAG_MASK 0x3fffUL
 #define TOSYA_APP_MIN POLICY_APP_ID_MIN
 #define TOSYA_APP_SPAN POLICY_APP_ID_SPAN
+/*
+ * The uids the framework hands out that stand for an app, per user: apps
+ * 10000..19999, sdk sandbox processes 20000..29999 and private compute core
+ * processes 30000..39999. The app a process belongs to is the id inside the uid
+ * taken modulo the app span, which is the same number for all three -- the
+ * sandbox and pcc uids are their app's plus one or two spans (Process.java
+ * FIRST_SDK_SANDBOX_UID / FIRST_PCC_UID, and PccIdSettingMap: pccUid = appId +
+ * 20000). So one range covers them all and one modulo maps them all.
+ */
+#define TOSYA_DOMAIN_END 40000u
 // app_zygote children are 90000-98999 too
 #define TOSYA_ISOLATED_START 90000u
 
