@@ -18,6 +18,12 @@
   load, on `KAUX_CMD_REFRESH`, and at the end of every names stream, because a module loaded before
   `/data` was complete found only part of them. The family speaks version 7.
 
+  The records a names stream carried are kept after publication, and a policy stream that ends re-lays
+  that set out with the `uid_<n>` names its own pairs imply. Those names -- the cgroup entries a hidden
+  uid owns outside the data trees -- are derived from the pairs, never sent from the other side, so a
+  policy that changed without a names stream used to leave them answered from pairs the kernel no
+  longer held. Ending a stream of any other kind no longer throws the records away.
+
 - The inline hook installer no longer refuses a target whose body holds an indirect branch: only the
   displaced prefix is relocated, so a hook that accepts such a target declares it. `lookup_fast` calls
   `d_revalidate` through a register, and without this the walk hook was never installed.

@@ -192,6 +192,8 @@ void tosya_dir_refresh(void);
 void tosya_dir_names_reset(void);
 int tosya_dir_name_add(u32 op, u32 caller, const u8 *name, u32 len);
 int tosya_dir_names_apply(void);
+/* Lay the published set out again with the uid names the current pairs imply. */
+int tosya_dir_names_reapply(void);
 /* The 128-bit secret a token stream carries (netlink.c). The synthetic names a
  * hidden lookup asks the filesystem about are derived from it and never leave
  * kernel memory: this only hands it to the directory side. */

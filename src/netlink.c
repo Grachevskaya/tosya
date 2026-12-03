@@ -100,8 +100,13 @@ static int kaux_begin(struct sk_buff *skb, struct genl_info *info)
 	g_offered = 0;
 	g_failed = 0;
 	g_policy_words = 0;
-	// A names stream is built from scratch, and a previous one that never ended leaves nothing.
-	tosya_dir_names_reset();
+	/*
+	 * A names stream replaces the whole set, so one that was left half-built leaves nothing. Any
+	 * other stream leaves the published set -- and the records behind it -- alone: a policy that
+	 * arrives next re-lays that set out rather than waiting for names that may not come.
+	 */
+	if (b->kind == KAUX_KIND_NAMES)
+		tosya_dir_names_reset();
 	mutex_unlock(&g_stream_lock);
 	mutex_unlock(&g_apply_lock);
 	return 0;
@@ -319,9 +324,21 @@ static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 	mutex_unlock(&g_stream_lock);
 
 	if (kind == KAUX_KIND_POLICY) {
+		int nrc;
+
 		/* The directory half derives the uid names from the same pairs, so it is handed them here. */
 		tosya_dir_uid_pairs(g_policy, words);
 		policy_apply(g_policy, words / 2u);
+		/*
+		 * And it is told now rather than at the next names stream: the cgroup entries those pairs
+		 * name are answered by a set that was laid out from the previous ones, and a stream that
+		 * never comes would leave them that way for good.
+		 */
+		nrc = tosya_dir_names_reapply();
+		if (nrc != 0) {
+			rc = nrc;
+			tosya_status_note(nrc);
+		}
 	} else if (kind == KAUX_KIND_APKS) {
 		u32 left = tosya_apk_stream_finish();
 		pr_info("tosya: apk stream: %u record(s), %u in the table, %u refused\n",

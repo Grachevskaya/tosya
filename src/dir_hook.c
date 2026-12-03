@@ -280,6 +280,16 @@ static u8 *g_dir_stage_names;
 static u32 g_dir_stage_names_n, g_dir_stage_names_cap;
 
 /*
+ * What the last names stream staged, and whether the set built from it is the one being answered:
+ * the records the stream carried are kept after publication (the uid names are appended after them),
+ * so a policy that changes afterwards can lay the same set out again with the names the new pairs
+ * imply. dir_stage_reset() is the only thing that drops it.
+ */
+static u32 g_dir_stage_stream_n;
+static u32 g_dir_stage_stream_names_n;
+static bool g_dir_stage_published;
+
+/*
  * The name's hash for our own tables: it selects a name bucket and, mixed with
  * the caller, a pair slot. Every match is still decided by the bytes.
  */
@@ -1585,6 +1595,9 @@ static void dir_stage_reset(void)
 	g_dir_stage_names = NULL;
 	g_dir_stage_names_n = 0;
 	g_dir_stage_names_cap = 0;
+	g_dir_stage_stream_n = 0;
+	g_dir_stage_stream_names_n = 0;
+	g_dir_stage_published = false;
 }
 
 // app is an app id, or TOSYA_APP_SPAN for every caller.
@@ -1662,7 +1675,10 @@ static int dir_names_apply(void)
 		kvfree_rcu(old, rcu);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
-	dir_stage_reset();
+	/*
+	 * The records stay: they are what a later policy re-lays out. A stream that replaces this set
+	 * resets them when it begins, and teardown resets them at exit.
+	 */
 	return 0;
 }
 
@@ -1996,6 +2012,8 @@ static void dir_mask_pool_prepare(void)
 
 int tosya_dir_names_apply(void)
 {
+	int rc;
+
 	/*
 	 * The parents are looked for again here. A module loaded before /data is complete finds only the
 	 * directories that exist then, and a stream that arrives later is the moment the rest can be taken:
@@ -2003,9 +2021,40 @@ int tosya_dir_names_apply(void)
 	 * device-encrypted tree stayed unprotected while the credential-encrypted one did not.
 	 */
 	tosya_dir_refresh();
+	/* Where the stream's own records end: the uid names are appended after them, and a later
+	 * policy rebuild cuts the staging back to this point before adding the ones it implies. */
+	g_dir_stage_stream_n = g_dir_stage_n;
+	g_dir_stage_stream_names_n = g_dir_stage_names_n;
 	dir_stage_uid_names();
 	dir_mask_pool_prepare();
-	return dir_names_apply();
+	rc = dir_names_apply();
+	g_dir_stage_published = rc == 0;
+	return rc;
+}
+
+/*
+ * The cgroup names a hidden uid owns are derived from the pairs the policy stream carried, so a policy
+ * that changes on its own -- a package added, an app id that moved -- would leave every one of them
+ * answered from pairs the kernel no longer holds. The set is laid out again here from the records the
+ * last names stream carried plus the uid names the current pairs imply, which is one step for both
+ * halves and needs nothing from the other side.
+ *
+ * A set that was never published has nothing to rebuild: the next names stream decides it whole.
+ */
+int tosya_dir_names_reapply(void)
+{
+	int rc;
+
+	if (!g_dir_stage_published)
+		return 0;
+	g_dir_stage_n = g_dir_stage_stream_n;
+	g_dir_stage_names_n = g_dir_stage_stream_names_n;
+	tosya_dir_refresh();
+	dir_stage_uid_names();
+	dir_mask_pool_prepare();
+	rc = dir_names_apply();
+	g_dir_stage_published = rc == 0;
+	return rc;
 }
 
 u32 tosya_dir_name_count(void)
