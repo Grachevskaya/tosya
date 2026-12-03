@@ -2054,6 +2054,9 @@ int tosya_dir_names_reapply(void)
 	dir_mask_pool_prepare();
 	rc = dir_names_apply();
 	g_dir_stage_published = rc == 0;
+	if (rc == 0 && TOSYA_DEBUG_ON())
+		pr_info("tosya: names laid out again for %u pair(s)\n",
+			g_uid_pairs_n / 2u);
 	return rc;
 }
 
