@@ -435,12 +435,13 @@ static void *worker(void *arg)
 			atomic_fetch_add(&g_errors, 1);
 			continue;
 		}
-		write(fd, "abcdefgh", 8);
+		if (write(fd, "abcdefgh", 8) != 8)
+			atomic_fetch_add(&g_errors, 1);
 		close(fd);
 		fd = open(path, O_RDONLY);
 		if (fd >= 0) {
 			ssize_t got = read(fd, buf, sizeof(buf));
-			if (got != 8)
+			if (got != 8 || memcmp(buf, "abcdefgh", 8) != 0)
 				atomic_fetch_add(&g_errors, 1);
 			close(fd);
 		} else {
@@ -451,6 +452,41 @@ static void *worker(void *arg)
 		atomic_fetch_add(&g_done, 1);
 	}
 	return NULL;
+}
+
+static int start_workers(pthread_t *threads)
+{
+	int started = 0;
+
+	for (long t = 0; t < NTHREADS; t++) {
+		int rc = pthread_create(&threads[started], NULL, worker,
+					(void *)t);
+
+		if (rc) {
+			printf("init: start worker %ld: %s\n", t, strerror(rc));
+			atomic_fetch_add(&g_errors, 1);
+		} else {
+			started++;
+		}
+	}
+	return started;
+}
+
+static void join_workers(pthread_t *threads, int started)
+{
+	for (int i = 0; i < started; i++) {
+		int rc = pthread_join(threads[i], NULL);
+
+		if (rc) {
+			printf("init: join worker: %s\n", strerror(rc));
+			atomic_fetch_add(&g_errors, 1);
+		}
+	}
+	if (atomic_load(&g_done) != NTHREADS * NROUNDS) {
+		printf("init: incomplete stress run, expected %d ops\n",
+		       NTHREADS * NROUNDS);
+		atomic_fetch_add(&g_errors, 1);
+	}
 }
 
 static void load(const char *path)
@@ -1200,14 +1236,13 @@ int main(void)
 	/* Eight threads through create, open, read and unlink while the ledger is pushed again: the
 	 * index, the records and the two locks are all under contention for real here. */
 	pthread_t th[NTHREADS];
-	for (long t = 0; t < NTHREADS; t++)
-		pthread_create(&th[t], NULL, worker, (void *)t);
+	int started = start_workers(th);
+
 	for (int round = 0; round < 40; round++) {
 		push_adds(recs, n, names);
 		usleep(20000);
 	}
-	for (int t = 0; t < NTHREADS; t++)
-		pthread_join(th[t], NULL);
+	join_workers(th, started);
 	status_read(&inodes, &offered, &updates);
 	printf("init: t_stress %llu ms", (now_us() - g_tprev) / 1000ull);
 	puts("");
