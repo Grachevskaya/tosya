@@ -258,7 +258,8 @@ struct policy;
  * two words it needs out of the same pointer the walk uses: one swap, one consistent whole. */
 extern struct policy *g_pol __rcu;
 
-u32 policy_lookup_slow(uid_t target, u32 app);
+/* Requires an RCU-pinned policy snapshot; cid must be read from that same snapshot. */
+u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot, u32 cid);
 void policy_tagless_note(void);
 
 // App id to hider id, shared by both halves so there is one implementation of it.
@@ -310,8 +311,9 @@ static __always_inline u32 policy_query(uid_t target)
 		rcu_read_unlock();
 		return 0;
 	}
+	cid = policy_lookup_slow(target, hot, cid);
 	rcu_read_unlock();
-	return policy_lookup_slow(target, app);
+	return cid;
 }
 
 void tosya_status_add_flags(unsigned int flags);

@@ -826,27 +826,18 @@ static u32 mask_bit(const u64 *m, u32 cid)
  * answer is exactly what must not exist here: a predictor can learn it and a clock can see
  * it. cmp + csel, two instructions, the same two whatever the answer is.
  */
-noinline u32 policy_lookup_slow(uid_t target, u32 app)
+/*
+ * Continue a query with the already-selected snapshot and caller id. The caller holds the RCU read
+ * lock from the hot-path identity check until the result has been read.
+ */
+noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
+				u32 cid)
 {
-	const struct policy *p;
+	/* policy_hot is the first member of struct policy. */
+	const struct policy *p = (const struct policy *)hot;
 	u32 t = (u32)target;
-	u32 cid, repl = 0, hit = 0, wild = 0, rk = 0, k, unit, sub, eq, bit, h;
+	u32 repl = 0, hit = 0, wild = 0, rk = 0, k, unit, sub, eq, bit, h;
 	const struct uid_pair *sl;
-	rcu_read_lock();
-	p = rcu_dereference(g_pol);
-
-	/* The tag is the identity, so this is one table load and a csel - no uid
-   * involved. */
-	cid = policy_cid_by_app(app, p);
-	/*
-	 * A caller with no rules is answered here: the hash and the masks below can
-	 * only turn this into a zero, and most callers are in that state, so the cost
-	 * a hooked syscall adds is the lookup and not the whole hot path.
-	 */
-	if (cid == POLICY_ID_NONE && !p->wild) {
-		rcu_read_unlock();
-		return 0;
-	}
 	/*
    * One hash for both the line and the slot inside it: the kernel's own uid
    * hash gives the bucket line directly (8 buckets per line) and its low bits
@@ -897,8 +888,6 @@ noinline u32 policy_lookup_slow(uid_t target, u32 app)
 	 */
 	repl = (u32)tosya_select((u64)(POLICY_REPL_BASE + rk), (u64)0,
 				 hit | wild);
-	rcu_read_unlock();
-
 	return repl;
 }
 
@@ -961,13 +950,26 @@ void noinline policy_tagless_note(void)
 u32 policy_lookup_as(uid_t caller, uid_t target)
 {
 	const u32 off = ((u32)caller % 100000u);
+	const u32 app = off - POLICY_APP_ID_MIN;
+	struct policy_hot *hot;
+	u32 cid, result;
 
 	if (off <= 1000u || (u32)caller == (u32)target)
 		return 0;
 	if (off < POLICY_APP_ID_MIN ||
 	    off >= POLICY_APP_ID_MIN + POLICY_APP_ID_SPAN)
 		return 0;
-	return policy_lookup_slow(target, off - POLICY_APP_ID_MIN);
+
+	rcu_read_lock();
+	hot = (struct policy_hot *)rcu_dereference(g_pol);
+	cid = policy_cid_hot(hot, app);
+	if (cid == POLICY_ID_NONE && !hot->wild) {
+		rcu_read_unlock();
+		return 0;
+	}
+	result = policy_lookup_slow(target, hot, cid);
+	rcu_read_unlock();
+	return result;
 }
 
 static void policy_reset(void)
