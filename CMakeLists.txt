@@ -37,7 +37,8 @@ list(APPEND SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-kmi.sh")
 
 # Kernel modules must be linked by kbuild (modpost, vermagic, symbol CRCs). kbuild
 # writes its objects into the M= directory, so every KMI builds inside
-# build/kmi/<kmi>/ with a private copy of its source files and headers.
+# build/kmi/<kmi>/ -- a directory that only holds symlinks to src/. The source tree
+# is therefore never written to, and no copy of it is needed either.
 set(_ko_outputs "")
 if(TOSYA_USE_PREBUILT_KO)
   file(GLOB _ko_outputs CONFIGURE_DEPENDS "${KO_DIR}/*.ko")

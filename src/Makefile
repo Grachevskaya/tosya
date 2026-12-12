@@ -1,6 +1,7 @@
 # kbuild fragment for the tosya module.
 #
-# CMake stages a copy of the inputs in build/kmi/<kmi>/. For a manual build:
+# Normally driven by CMake (which runs kbuild inside build/kmi/<kmi>/, a directory
+# holding only symlinks to this source tree), but a manual build works too:
 #   make -C <KDIR> ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- M=$PWD/src modules
 #
 # CROSS_COMPILE matters for the old trees: they take the target triple from it, and without it
@@ -8,7 +9,8 @@
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
-# Resolve paths relative to this KMI's Makefile.
+# abspath, not realpath: kbuild is invoked through a symlink staging directory, and
+# realpath would resolve it back to the real source directory, writing objects there.
 MDIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 ODIR := $(MDIR)
 

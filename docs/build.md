@@ -6,7 +6,7 @@ Android NDK.
 
 Each KMI builds with its DDK compiler so that Clang CFI and shadow call stack
 instrumentation match. Kbuild links the module and writes its objects into
-`build/kmi/<KMI>`. Each stage holds copies of the module sources, headers and Makefile.
+`build/kmi/<KMI>`, a directory holding symlinks to `src/`.
 Host tests use the system compiler and linker from `getconf PATH`. Set `CLANG_FORMAT`
 to select a specific formatter.
 
