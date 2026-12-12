@@ -39,27 +39,30 @@ import sys
 from pathlib import Path
 
 
-def issues(name, data):
-    if name.endswith(('.sh', '.yml', '.yaml', '.prop', '.md', '.txt', '.cmake')) and b'\t' in data:
-        yield 'contains a tab'
+SPACE_INDENTED = ('.sh', '.yml', '.yaml', '.prop', '.md', '.txt', '.cmake')
+
+
+def checks(name):
+    # Report only the first hit per rule, even for a file converted entirely to CRLF.
+    if name.endswith(SPACE_INDENTED):
+        yield rb'\t', 'contains a tab'
     if name.endswith('.md'):
-        if not data.startswith(b'# '):
-            yield 'first line is not a markdown heading'
-        if re.search(rb'^#+[^ #\r\n]', data, re.MULTILINE):
-            yield 'a heading has no space after its hashes'
-    if re.search(rb'[ \t]\r?$', data, re.MULTILINE):
-        yield 'trailing whitespace'
-    if b'\r' in data:
-        yield 'CRLF line ending'
-    if data and not data.endswith(b'\n'):
-        yield 'no newline at end of file'
+        yield rb'\A(?!# )', 'first line is not a markdown heading'
+        yield rb'^#+[^ #\r\n]', 'a heading has no space after its hashes'
+    yield rb'[ \t]\r?$', 'trailing whitespace'
+    yield rb'\r', 'carriage return (expected LF)'
+    yield rb'[^\n]\Z', 'no newline at end of file'
 
 
 failed = False
 for name in sys.argv[1:]:
-    for issue in issues(name, Path(name).read_bytes()):
-        print(f'  {name}: {issue}')
-        failed = True
+    data = Path(name).read_bytes()
+    for pattern, issue in checks(name):
+        match = re.search(pattern, data, re.MULTILINE)
+        if match:
+            line = data.count(b'\n', 0, match.start()) + 1
+            print(f'{name}:{line}: {issue}')
+            failed = True
 sys.exit(failed)
 PY
 
@@ -68,7 +71,7 @@ echo "shell: ${#sh[@]} files"
 for f in "${sh[@]}"; do bash -n "$f" || note "$f: syntax"; done
 
 echo
-if [ "$fail" = 0 ]; then
+if ((fail == 0)); then
   echo 'format: OK'
 else
   echo 'format: FAILED'
