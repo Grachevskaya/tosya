@@ -845,10 +845,13 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 	h = policy_bucket(t, g_hash.bits);
 	sub = h & (POLICY_WAY - 1);
 	{
-		u32 mir = h >> 3, own = policy_index_own(t, p->shift),
-		    m = (u32)0 - p->mirror;
+		const u32 mirror_unit = h >> 3;
 
-		unit = (mir & m) | (own & ~m);
+		/* The published layout mode is target-independent; avoid hashing twice. */
+		if (likely(p->mirror))
+			unit = mirror_unit;
+		else
+			unit = policy_index_own(t, p->shift);
 	}
 	sl = &p->tgt[(size_t)unit * POLICY_WAY + sub];
 	if (p->nprobe == 1) {
