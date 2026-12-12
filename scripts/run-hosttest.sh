@@ -19,7 +19,8 @@ can_link_host_program() {
 }
 if ! can_link_host_program; then
   echo 'Host link probe failed. Retrying with the system toolchain.' >&2
-  export PATH="$(command -p getconf PATH):$PATH"
+  system_path=$(command -p getconf PATH)
+  export PATH="$system_path:$PATH"
   can_link_host_program || { echo 'Cannot link a host program with cc.' >&2; exit 1; }
 fi
 

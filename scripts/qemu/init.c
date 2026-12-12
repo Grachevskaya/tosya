@@ -27,6 +27,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include "../../src/include/kaux.h"
 
 #define CMD_PING 1
 #define CMD_BEGIN 2
@@ -44,7 +45,6 @@
 
 static int g_fd = -1;
 static int g_family = -1;
-static int g_fail = 0;
 static unsigned int g_failed, g_failed_total;
 
 struct rec {
@@ -68,7 +68,7 @@ static int send_cmd(int cmd, const void *blob, int len)
 	nlh->nlmsg_seq = 1;
 	gh = (void *)NLMSG_DATA(nlh);
 	gh->cmd = cmd;
-	gh->version = 7;
+	gh->version = KAUX_FAMILY_VERSION;
 	if (blob != NULL && len > 0) {
 		struct nlattr *a = (void *)(buf + total);
 		a->nla_type = ATTR_BLOB;
@@ -391,6 +391,36 @@ static int dir_inos(const char *dir, const char **names,
 static atomic_int g_done = 0;
 static atomic_int g_errors = 0;
 
+static int wait_child(pid_t pid, int *status)
+{
+	pid_t waited;
+
+	if (pid <= 0) {
+		printf("init: fork failed: %s\n", strerror(errno));
+		return -1;
+	}
+	do {
+		waited = waitpid(pid, status, 0);
+	} while (waited < 0 && errno == EINTR);
+	if (waited != pid) {
+		printf("init: waitpid %d: %s\n", pid, strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int check_child(pid_t pid)
+{
+	int status;
+
+	if (wait_child(pid, &status) < 0 || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0) {
+		atomic_fetch_add(&g_errors, 1);
+		return -1;
+	}
+	return 0;
+}
+
 static void *worker(void *arg)
 {
 	long id = (long)arg;
@@ -440,10 +470,15 @@ static void load(const char *path)
 			printf("init: exec lkmloader: %s\n", strerror(errno));
 			_exit(127);
 		}
-		if (pid > 0) {
-			int status = 0;
+		{
+			int status;
 
-			waitpid(pid, &status, 0);
+			if (wait_child(pid, &status) < 0) {
+				atomic_fetch_add(&g_errors, 1);
+				return;
+			}
+			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+				atomic_fetch_add(&g_errors, 1);
 			printf("init: lkmloader -> exit %d (%s)\n",
 			       WIFEXITED(status) ? WEXITSTATUS(status) : -1,
 			       WIFEXITED(status) && WEXITSTATUS(status) == 0 ?
@@ -515,6 +550,7 @@ static void check_stated(void)
 	}
 	pid = fork();
 	if (pid < 0) {
+		atomic_fetch_add(&g_errors, 1);
 		printf("init: fork stated: %s\n", strerror(errno));
 		return;
 	}
@@ -538,15 +574,12 @@ static void check_stated(void)
 		close(log);
 	}
 	if (kill(pid, SIGKILL) < 0 && errno != ESRCH) {
+		atomic_fetch_add(&g_errors, 1);
 		printf("init: kill stated: %s\n", strerror(errno));
 		return;
 	}
-	while (waitpid(pid, NULL, 0) < 0) {
-		if (errno == EINTR)
-			continue;
-		printf("init: waitpid stated: %s\n", strerror(errno));
-		break;
-	}
+	if (wait_child(pid, NULL) < 0)
+		atomic_fetch_add(&g_errors, 1);
 }
 
 int main(void)
@@ -765,6 +798,8 @@ int main(void)
 	printf("init: %d cpus, family %d\n", (int)sysconf(_SC_NPROCESSORS_ONLN),
 	       g_family);
 	if (g_family <= 0) {
+		if (!cmdline_has("tosya.noload"))
+			atomic_fetch_add(&g_errors, 1);
 		printf("init: no family, stopping\n");
 		goto out;
 	}
@@ -989,13 +1024,7 @@ int main(void)
 				}
 				_exit(0);
 			}
-			if (kid > 0) {
-				int st = 0;
-
-				waitpid(kid, &st, 0);
-				if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-					g_fail = 1;
-			}
+			check_child(kid);
 		}
 	}
 
@@ -1119,13 +1148,7 @@ int main(void)
 			}
 			_exit(0);
 		}
-		if (kid > 0) {
-			int st = 0;
-
-			waitpid(kid, &st, 0);
-			if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-				g_fail = 1;
-		}
+		check_child(kid);
 	}
 
 	{
@@ -1136,7 +1159,7 @@ int main(void)
 		printf("init: cgroup untagged sees uid_999=%d\n",
 		       r_system_side);
 		if (r_system_side != 0)
-			g_fail = 1;
+			atomic_fetch_add(&g_errors, 1);
 	}
 	{
 		pid_t kid = fork();
@@ -1154,13 +1177,7 @@ int main(void)
 			       r_other_user ? strerror(errno) : "visible");
 			_exit(r_other_user == 0 ? 1 : 0);
 		}
-		if (kid > 0) {
-			int st = 0;
-
-			waitpid(kid, &st, 0);
-			if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-				g_fail = 1;
-		}
+		check_child(kid);
 	}
 
 	/* Nothing has opened them since the push, so the records have met no inode yet. Opening is what
@@ -1288,16 +1305,16 @@ int main(void)
 			printf("init: collide: mkdir %s -> %d (%s)\n", path, r,
 			       r ? strerror(errno) : "ok");
 			if (r != 0)
-				g_fail = 1;
+				atomic_fetch_add(&g_errors, 1);
 			r = mkdir(hpath, 0755);
 			printf("init: collide: mkdir %s -> %d (%s)\n", hpath, r,
 			       r ? strerror(errno) : "ok");
 			if (r != 0)
-				g_fail = 1;
+				atomic_fetch_add(&g_errors, 1);
 			r = push_names(one, who, 1);
 			printf("init: collide: names push -> %d\n", r);
 			if (r != 0)
-				g_fail = 1;
+				atomic_fetch_add(&g_errors, 1);
 			r = stat(path, &d);
 			printf("init: collide: untagged sees candidate=%d (%s)\n",
 			       r, r ? strerror(errno) : "exists");
@@ -1341,16 +1358,8 @@ int main(void)
 						      0 :
 						      1);
 				}
-				if (kid > 0) {
-					int st = 0;
-
-					waitpid(kid, &st, 0);
-					if (!WIFEXITED(st) ||
-					    WEXITSTATUS(st) != 0)
-						g_fail = 1;
-					else
-						printf("init: collide: wide-key assertion ok\n");
-				}
+				if (check_child(kid) == 0)
+					printf("init: collide: wide-key assertion ok\n");
 			}
 		}
 	}
@@ -1383,14 +1392,14 @@ int main(void)
 			printf("init: mixkey: mkdir hidden len=%u -> %d (%s)\n",
 			       lens[i], r, r ? strerror(errno) : "ok");
 			if (r != 0)
-				g_fail = 1;
+				atomic_fetch_add(&g_errors, 1);
 			names[i] = base[i];
 			who[i] = 10000u + 123u;
 		}
 		r = push_names(names, who, MIX_N);
 		printf("init: mixkey: names push -> %d\n", r);
 		if (r != 0)
-			g_fail = 1;
+			atomic_fetch_add(&g_errors, 1);
 		for (i = 0; i < MIX_N; i++)
 			for (j = 0; j < MIX_C; j++) {
 				char cand[96];
@@ -1404,7 +1413,7 @@ int main(void)
 				if (r != 0) {
 					printf("init: mixkey: mkdir candidate %s -> %d (%s)\n",
 					       cand, r, strerror(errno));
-					g_fail = 1;
+					atomic_fetch_add(&g_errors, 1);
 				}
 			}
 		kid = fork();
@@ -1437,15 +1446,8 @@ int main(void)
 			       MIX_N * MIX_C, bad);
 			_exit(bad ? 1 : 0);
 		}
-		if (kid > 0) {
-			int st = 0;
-
-			waitpid(kid, &st, 0);
-			if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
-				g_fail = 1;
-			else
-				printf("init: mixkey: assertion ok\n");
-		}
+		if (check_child(kid) == 0)
+			printf("init: mixkey: assertion ok\n");
 	}
 #endif
 

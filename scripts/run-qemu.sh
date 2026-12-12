@@ -17,7 +17,7 @@
 #   iommu out of the way, which is what lets the kernel read the table at all.
 #
 #   scripts/run-qemu.sh [kmi]        default: android14-6.1
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
 kmi=${1:-android14-6.1}
@@ -28,9 +28,12 @@ objcopy=${ARM_OBJCOPY:-aarch64-linux-gnu-objcopy}
 
 for t in "$cc" "$qemu" "$objcopy"; do
   command -v "$t" >/dev/null || { echo "missing $t" >&2; exit 1; }
- done
+done
 
-root=build/qemu
+mkdir -p build/qemu
+export TMPDIR="$PWD/build/qemu"
+root=$(mktemp -d "$TMPDIR/run.XXXXXXXX")
+trap 'rm -rf "$root"' EXIT
 ko=build/ko/${kmi}_arm64_tosya.ko
 [ -f "$ko" ] || { echo "no $ko -- build the module first" >&2; exit 1; }
 
@@ -48,7 +51,7 @@ fi
 if [ -n "${TOSYA_QEMU_IMAGE:-}" ]; then
   cp -f "$TOSYA_QEMU_IMAGE" "$root/Image"
 else
-"$objcopy" -O binary "$ddk/kdir/$kmi/vmlinux" "$root/Image"
+  "$objcopy" -O binary "$ddk/kdir/$kmi/vmlinux" "$root/Image"
 fi
 
 img=$root/apks.img
@@ -64,7 +67,7 @@ echo "== $kmi, 8 cpus, $(stat -c%s "$root/Image") byte image, $(stat -c%s "$img"
 # that count instead of the host's, and TCG runs in one thread so the same boot does the same count twice.
 extra=()
 if [ -n "${TOSYA_QEMU_ICOUNT:-}" ]; then
-  extra=(-accel tcg,thread=single -icount "shift=${TOSYA_QEMU_ICOUNT},sleep=off" -rtc clock=vm)
+  extra=(-accel "tcg,thread=single" -icount "shift=${TOSYA_QEMU_ICOUNT},sleep=off" -rtc clock=vm)
 fi
 timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 "${extra[@]}" \
   -kernel "$root/Image" -initrd "$root/initramfs.cpio" \
@@ -73,4 +76,14 @@ timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 "${
   -drive file="$img",if=none,id=hd_user,format=raw,file.locking=off \
   -device nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,nguid=12345678123412341234123412341234,eui64=0x0011223344556677 \
   -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 ${TOSYA_CMDLINE:-}" \
-  -nographic -no-reboot
+  -nographic -no-reboot | tee "$root/console.log"
+
+# A clean shutdown alone says nothing about the guest assertions.
+case " ${TOSYA_CMDLINE:-} " in
+  *' tosya.sc '*) expected='sc: done' ;;
+  *) expected='init: done, 0 errors' ;;
+esac
+if ! grep -aFxq -e "$expected" -e "$expected"$'\r' "$root/console.log"; then
+  echo "Missing guest success marker: $expected" >&2
+  exit 1
+fi

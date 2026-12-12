@@ -9,8 +9,9 @@ set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
 
-kmi=$(ls build/kmi 2>/dev/null | head -1)
-if [ -z "$kmi" ]; then
+candidates=(build/kmi/android*-*)
+kmi=${candidates[0]##*/}
+if [ ! -d "${candidates[0]}" ]; then
   echo "no build/kmi/* -- build the module first" >&2
   exit 1
 fi

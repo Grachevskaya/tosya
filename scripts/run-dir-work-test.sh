@@ -61,7 +61,6 @@ fi
 # One process per (scenario, mode). The counters are reset after the set is
 # installed, so mode=cold counts one walk and mode=both counts two; the difference
 # is the second walk, which is the state a repeated stat() finds.
-gcdir=
 run_cov() { # scenario mode links dir
   sc=$1; mode=$2; links=$3; d=$4
   # A counter file left by an earlier build carries a different checksum, and libgcov

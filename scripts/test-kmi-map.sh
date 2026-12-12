@@ -7,21 +7,29 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-stage=build/kmi-map
-rm -rf "$stage"
-mkdir -p "$stage/ko"
-for kmi in $(ls build/ko 2>/dev/null | sed 's/_arm64_tosya\.ko$//' | sort -u); do
-  : >"$stage/ko/${kmi}_arm64_tosya.ko"
+installer=${KMI_INSTALLER:-../asya/zygote/src/main/assets/customize.d/30-select-kmi.sh}
+[ -r "$installer" ] || { echo "Missing KMI installer: $installer (set KMI_INSTALLER)" >&2; exit 1; }
+mkdir -p build
+export TMPDIR="$PWD/build"
+stage=$(mktemp -d "$TMPDIR/kmi-map.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/ko"
+for module in build/ko/*_arm64_tosya.ko; do
+  [ -f "$module" ] || { echo 'FAIL: build the modules first' >&2; exit 1; }
+  : >"$stage/ko/${module##*/}"
 done
-if [ -z "$(ls -A "$stage/ko")" ]; then
-  echo "FAIL: build/ko is empty; build the modules first"
-  exit 1
-fi
 
-MODPATH=$stage
-ui_print() { echo "  [installer] $*"; }
+# Exercise just the installer function, with a synthetic release and empty module files.
+export MODPATH=$stage
+# The sourced selector calls these two test doubles.
+# shellcheck disable=SC2329
+ui_print() { echo "  [installer] $*" >&2; }
+# shellcheck disable=SC2329
 uname() { echo "$CASE"; }
-. <(sed -n '/^kmi_from_uname()/,/^}/p' module/customize.sh)
+sed -n '/^kmi_from_uname()/,/^}/p' "$installer" >"$stage/selector.sh"
+# shellcheck source=/dev/null
+. "$stage/selector.sh"
+declare -F kmi_from_uname >/dev/null || { echo 'Missing kmi_from_uname' >&2; exit 1; }
 
 fail=0
 check() {

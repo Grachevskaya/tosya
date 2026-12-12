@@ -22,5 +22,5 @@ for n in $(seq 1 "$runs"); do
   TOSYA_CMDLINE="tosya.sc tosya.scorder=$n" timeout 900 bash scripts/run-qemu.sh "$kmi" > "$log" 2>&1 ||
     { echo "run $n failed" >&2; exit 1; }
   printf '%s samples, %s\n' "$(grep -c '^sc,' "$log" || true)" \
-    "$(grep -a '^sc: done' "$log" >/dev/null && echo done || echo INCOMPLETE)"
+    "$(grep -a '^sc: done' "$log" >/dev/null && echo 'done' || echo INCOMPLETE)"
 done

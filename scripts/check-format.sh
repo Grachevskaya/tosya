@@ -31,7 +31,7 @@ for f in "${text[@]}"; do
   # Kernel sources and Makefile recipes are indented with tabs by their own rules, so the tab
   # check only covers the file types this repository writes itself.
   case "$f" in
-  *.sh | *.yml | *.yaml | *.prop | *.md | *.txt | *.cmake | CMakeLists.txt | */CMakeLists.txt)
+  *.sh | *.yml | *.yaml | *.prop | *.md | *.txt | *.cmake)
     grep -qP '\t' "$f" && note "$f: contains a tab"
     case "$f" in
     *.md)
