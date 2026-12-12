@@ -587,8 +587,9 @@ static u32 g_nd_last_off;
  *     precomputed hash(M), or leave the original bytes and hash in place.
  *
  * There is no allocation, no lock and no scratch buffer: the mask bytes live in
- * the published set, and replaced sets are retained so the pointer in nd->last
- * stays valid when lookup_slow() reads it after the hook has returned.
+ * the module-lifetime mask pool so the pointer in nd->last stays valid if
+ * lookup_slow() sleeps after the hook has returned, while replaced sets are
+ * freed after an RCU grace period.
  */
 noinline struct dentry *tosya_lookup_fast_hook(void *nd)
 {

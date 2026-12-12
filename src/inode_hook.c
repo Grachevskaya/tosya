@@ -27,7 +27,6 @@
 #include "tosya.h"
 // KAUX_OP_*: the actions a stream record can carry
 #include "kaux.h"
-#include <linux/string.h> /* strcmp: a stream entry is claimed by its path */
 
 // the host test has no inodes to shadow
 #ifndef TOSYA_HOST_TEST
@@ -587,10 +586,25 @@ static bool shadow_apply(struct inode *inode, bool locked)
 	cur = READ_ONCE(inode->i_fop);
 	if (cur == NULL || cur == &s->fops)
 		return false;
-	if (s->orig_fops == NULL)
-		shadow_build(s, cur);
-	else if (cur != READ_ONCE(s->orig_fops))
+	if (READ_ONCE(s->orig_fops) == NULL) {
+		if (locked) {
+			if (READ_ONCE(s->orig_fops) == NULL)
+				shadow_build(s, cur);
+			else if (cur != READ_ONCE(s->orig_fops))
+				return false;
+		} else {
+			mutex_lock(&g_shadow_lock);
+			if (READ_ONCE(s->orig_fops) == NULL) {
+				shadow_build(s, cur);
+			} else if (cur != READ_ONCE(s->orig_fops)) {
+				mutex_unlock(&g_shadow_lock);
+				return false;
+			}
+			mutex_unlock(&g_shadow_lock);
+		}
+	} else if (cur != READ_ONCE(s->orig_fops)) {
 		return false; /* another table: never replaced */
+	}
 	WRITE_ONCE(inode->i_fop, &s->fops);
 	return true;
 }

@@ -32,6 +32,7 @@ static DEFINE_MUTEX(g_stream_lock);
  * upload waits on it. */
 static DEFINE_MUTEX(g_apply_lock);
 static u32 g_token[4]; /* the name both halves use, as it arrived */
+static bool g_token_changed;
 static bool g_open; // a BEGIN without its END yet
 static u32 g_owner;
 static unsigned long g_deadline;
@@ -80,7 +81,9 @@ static int kaux_begin(struct sk_buff *skb, struct genl_info *info)
 	int rc;
 
 	rc = kaux_blob(info, &p, &len);
-	if (rc || len < sizeof(*b))
+	if (rc)
+		return rc;
+	if (len < sizeof(*b))
 		return -EINVAL;
 	b = (const struct kaux_begin *)p;
 	if (b->kind > KAUX_KIND_MAX)
@@ -100,6 +103,7 @@ static int kaux_begin(struct sk_buff *skb, struct genl_info *info)
 	g_offered = 0;
 	g_failed = 0;
 	g_policy_words = 0;
+	g_token_changed = false;
 	/*
 	 * A names stream replaces the whole set, so one that was left half-built leaves nothing. Any
 	 * other stream leaves the published set -- and the records behind it -- alone: a policy that
@@ -202,7 +206,8 @@ static int kaux_batch_policy(const struct kaux_batch *b, const u32 *p,
 		return -EINVAL;
 
 	mutex_lock(&g_stream_lock);
-	need = g_policy_words + b->count * KAUX_POLICY_REC_WORDS;
+	/* Each policy record stores two words (caller, target) in g_policy. */
+	need = g_policy_words + b->count * 2u;
 	if (need > KAUX_POLICY_BYTES / 4u) {
 		rc = -E2BIG;
 		goto out;
@@ -251,7 +256,7 @@ static int kaux_batch(struct sk_buff *skb, struct genl_info *info)
 {
 	const struct kaux_batch *b;
 	const u32 *p;
-	u32 len, words;
+	u32 len, words, kind;
 	int rc = kaux_blob(info, &p, &len);
 
 	if (rc)
@@ -267,9 +272,10 @@ static int kaux_batch(struct sk_buff *skb, struct genl_info *info)
 	}
 	g_deadline = jiffies + 5 * HZ;
 	g_offered += b->count;
+	kind = g_kind;
 	mutex_unlock(&g_stream_lock);
 
-	switch (g_kind) {
+	switch (kind) {
 	case KAUX_KIND_POLICY:
 		rc = kaux_batch_policy(b, p, words);
 		break;
@@ -279,7 +285,10 @@ static int kaux_batch(struct sk_buff *skb, struct genl_info *info)
 			rc = -EINVAL;
 			break;
 		}
-		memcpy(g_token, p + 1, sizeof(g_token));
+		if (memcmp(g_token, p + 1, sizeof(g_token)) != 0) {
+			memcpy(g_token, p + 1, sizeof(g_token));
+			g_token_changed = true;
+		}
 		break;
 	case KAUX_KIND_APKS:
 		rc = kaux_batch_apks(b, p, words);
@@ -302,11 +311,24 @@ static int kaux_batch(struct sk_buff *skb, struct genl_info *info)
 // One owner through END. BEGIN cannot overwrite the policy buffer during apply.
 static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 {
-	u32 kind, words, offered, failed;
+	u32 kind, words, offered, failed, end_flags = 0;
+	bool token_changed;
 	int rc = kaux_version(info);
 
 	if (rc)
 		return rc;
+	if (info->attrs[KAUX_ATTR_BLOB]) {
+		const u32 *p = nla_data(info->attrs[KAUX_ATTR_BLOB]);
+		u32 len = nla_len(info->attrs[KAUX_ATTR_BLOB]);
+
+		if (len == sizeof(struct kaux_end)) {
+			end_flags = ((const struct kaux_end *)p)->flags;
+			if (end_flags & ~KAUX_END_F_DEFER_DIR)
+				return -EINVAL;
+		} else if (len != 0u) {
+			return -EINVAL;
+		}
+	}
 	mutex_lock(&g_apply_lock);
 	mutex_lock(&g_stream_lock);
 	if (!g_open || g_owner != info->snd_portid) {
@@ -318,26 +340,44 @@ static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 	words = g_policy_words;
 	offered = g_offered;
 	failed = g_failed;
+	token_changed = g_token_changed;
 	g_open = false;
 	g_kind = 0;
 	g_offered = 0;
+	g_token_changed = false;
 	mutex_unlock(&g_stream_lock);
 
 	if (kind == KAUX_KIND_POLICY) {
-		int nrc;
+		int prc = policy_apply(g_policy, words / 2u);
 
-		/* The directory half derives the uid names from the same pairs, so it is handed them here. */
-		tosya_dir_uid_pairs(g_policy, words);
-		policy_apply(g_policy, words / 2u);
-		/*
-		 * And it is told now rather than at the next names stream: the cgroup entries those pairs
-		 * name are answered by a set that was laid out from the previous ones, and a stream that
-		 * never comes would leave them that way for good.
-		 */
-		nrc = tosya_dir_names_reapply();
-		if (nrc != 0) {
-			rc = nrc;
-			tosya_status_note(nrc);
+		if (prc != 0) {
+			rc = prc;
+			tosya_status_note(prc);
+		} else {
+			tosya_status_inc_policy_updates();
+			/* The directory half derives the uid names from the same pairs, so it is handed them here. */
+			tosya_dir_uid_pairs(g_policy, words);
+			/*
+			 * Re-lay the published names immediately unless the caller explicitly
+			 * deferred it because a KAUX_KIND_NAMES stream follows right behind.
+			 */
+			if ((end_flags & KAUX_END_F_DEFER_DIR) == 0u) {
+				int nrc = tosya_dir_names_reapply();
+
+				if (nrc != 0) {
+					rc = nrc;
+					tosya_status_note(nrc);
+				}
+			}
+		}
+	} else if (kind == KAUX_KIND_TOKEN) {
+		if (token_changed) {
+			int nrc = tosya_dir_names_reapply();
+
+			if (nrc != 0) {
+				rc = nrc;
+				tosya_status_note(nrc);
+			}
 		}
 	} else if (kind == KAUX_KIND_APKS) {
 		u32 left = tosya_apk_stream_finish();
@@ -354,14 +394,9 @@ static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 			rc = nrc;
 			tosya_status_note(nrc);
 		} else {
-			/*
-			 * A user may have appeared since the last pass; the
-			 * names only reach directories that are protected.
-			 */
-			tosya_dir_refresh();
+			tosya_status_inc_names_updates();
 			tosya_status_set_hidden(tosya_dir_name_count(),
 						tosya_dir_guard_count());
-			tosya_status_set_hidden_failed(failed);
 			pr_info("tosya: hidden-name stream: %u record(s), %u name(s), %u refused\n",
 				offered, tosya_dir_name_count(), failed);
 			if (failed)
@@ -423,14 +458,11 @@ static int kaux_status(struct sk_buff *skb, struct genl_info *info)
 	if (kaux_version(info))
 		return -EPROTONOSUPPORT;
 
-	tosya_status_get(&st);
-
-	// APK counters are owned by tosya_status_set_apks, never by token/name streams.
-
 	out = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
 	if (!out)
 		return -ENOMEM;
 	mutex_lock(&g_apply_lock);
+	tosya_status_get(&st);
 	memcpy(st.token, g_token, sizeof(g_token));
 	mutex_unlock(&g_apply_lock);
 	hdr = genlmsg_put_reply(out, info, &kaux_family, 0, KAUX_CMD_STATUS);
@@ -455,10 +487,6 @@ static const struct genl_ops kaux_ops[] = {
 	{ .cmd = KAUX_CMD_END, .flags = GENL_ADMIN_PERM, .doit = kaux_end },
 };
 
-static const struct genl_multicast_group kaux_mcgrps[] = {
-	{ .name = "events" }
-};
-
 static struct genl_family kaux_family = {
 	.name = KAUX_FAMILY_NAME,
 	.version = KAUX_FAMILY_VERSION,
@@ -469,8 +497,6 @@ static struct genl_family kaux_family = {
 	.module = THIS_MODULE,
 	.ops = kaux_ops,
 	.n_ops = ARRAY_SIZE(kaux_ops),
-	.mcgrps = kaux_mcgrps,
-	.n_mcgrps = ARRAY_SIZE(kaux_mcgrps),
 };
 
 int netlink_init(void)

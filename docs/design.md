@@ -283,8 +283,9 @@ the running kernel's config (`/proc/config.gz`).
   each target. Replacement selection uses `csel`, reducing branches on the hiding decision.
   Caller lookup, identity handling, and the native UID lookup still have their own control flow.
   `scripts/lookup_model.py` models policy table accesses, not total kernel execution time.
-- Replacements come from 20001..24096 and are checked for absence when the policy is applied.
-  That check is a snapshot, so the inline path must retain its live-replacement collision guard.
+- Replacements come from 40001..44096 (outside all Android app/sandbox/PCC/isolated UID ranges)
+  and are selected arithmetically for the detected UID hash. The inline path retains its
+  live-replacement collision guard in case a UID in that window becomes live.
 - The inline entry accepts a normal function argument and does not rewrite syscall `pt_regs`.
 - The kernel only compares numbers; whatever needs a path, a package name or JSON happens in
   the userspace half, and what arrives is checked for shape and size.
@@ -307,32 +308,33 @@ the running kernel's config (`/proc/config.gz`).
 
 ## Protocol
 
-Little endian, defined once in `include/kaux.h`, which the module and the tool both include. The
-family is named after the module, `tosya`, because generic netlink families share one
-namespace: a generic name could be taken by another module, and the tool resolves the family by name,
-so it would then be talking to that module. The family version is 4 and the kernel rejects a request
-that does not carry it, so a helper and a module of different versions cannot read each other's
-command ids. It was 3 through 0.3.x; 4 renamed the family and put one mechanism name per family in
-the status, which changed the structure's size, and the tool checks the status's magic, size and
-version before it believes anything in it.
+Little endian, defined once in `include/kaux.h`, which the module and the userspace helpers share.
+The family is named after the module, `tosya`, because generic netlink families share one namespace:
+a generic name could be taken by another module, and clients resolve the family by name. The family
+version is 8 and the kernel rejects any request that does not carry it with `-EPROTONOSUPPORT`.
+`struct kaux_status` carries magic, size (164 bytes) and version so a reader built for another layout
+refuses it rather than misreading fields.
 
 ```
-KAUX_CMD_PING         (1)  no payload, ACK only
-KAUX_CMD_STAGE_BEGIN  (2)  blob: struct kaux_begin {u32 kind, u32 bytes, u32 crc32}
-KAUX_CMD_STAGE_CHUNK  (3)  blob: u32 offset, u32 len, then len bytes
-KAUX_CMD_STAGE_COMMIT (4)  no payload: byte count and CRC are checked, then applied
-KAUX_CMD_STATUS       (5)  reply: KAUX_ATTR_STATUS = struct kaux_status
+KAUX_CMD_PING     (1)  no payload, ACK only
+KAUX_CMD_BEGIN    (2)  blob: struct kaux_begin { u32 kind } (POLICY=0, APKS=1, TOKEN=4, NAMES=5)
+KAUX_CMD_BATCH    (3)  blob: struct kaux_batch { u32 count } followed by count self-delimited records
+KAUX_CMD_END      (4)  optional blob: struct kaux_end { u32 flags } (KAUX_END_F_DEFER_DIR=0x1)
+KAUX_CMD_STATUS   (5)  reply: KAUX_ATTR_STATUS = struct kaux_status (164 bytes)
+KAUX_CMD_REFRESH  (6)  no payload: re-scan protected parent directories and index newly added guards
 ```
 
-Family `kaux`, all commands `GENL_ADMIN_PERM`; a blob over 32 KiB is rejected before it is parsed.
-A blob goes up in chunks and only becomes live when the commit matches what was announced, so a
-half-uploaded policy never takes effect. `struct kaux_status` carries magic, size and version, so a
-reader that is not looking at the structure it was built for says so instead of misreading it.
+Family `tosya`, all commands `GENL_ADMIN_PERM`; a batch payload over 32 KiB is rejected before
+parsing. `POLICY` and `NAMES` streams are staged and atomically swapped on `END` (with
+`KAUX_END_F_DEFER_DIR` letting a `POLICY` stream skip an intermediate directory index rebuild when a
+`NAMES` stream immediately follows). `APKS` records apply incrementally per batch and rebuild the
+cuckoo index at `END`.
 
 | limit | value |
 |---|---|
-| `(caller, target)` pairs | 65536 |
-| callers | 4096 |
-| code dirs (`TOSYA_APK_MAX`) | 10000 |
-| netlink blob (`KAUX_STAGED_BYTES`) | 2 MiB |
-| netlink message (`MAX_BLOB_BYTES`) | 32 KiB |
+| `(caller, target)` pairs (`POLICY_MAX_PAIRS`) | 65536 |
+| callers (`POLICY_MAX_CALLERS`) | 4096 |
+| apk/lib records (`TOSYA_APK_MAX`) | 65536 |
+| protected parent dirs (`TOSYA_DIR_MAX`) | 1024 |
+| hidden names per set (`TOSYA_HIDDEN_MAX`) | 8192 |
+| netlink batch payload (`KAUX_BATCH_BYTES`) | 32 KiB |

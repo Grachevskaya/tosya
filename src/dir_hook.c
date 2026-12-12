@@ -495,16 +495,17 @@ static struct dir_mask_blob *g_mask_tab;
 static u32 g_mask_tab_slots; // power of two
 static u32 g_mask_tab_n;
 static u32 g_mask_bytes; // what the pool holds, so a report can say
-static u32 g_mask_reused; // blobs a later set asked for again
-static u32 g_mask_handed; // walks that were given a mask pointer
+static u32 g_mask_handed; // non-zero once any walk was given a mask pointer
 
 static u32 dir_mask_tab_pos(const struct dir_mask_blob *tab, u32 slots,
-			    u32 hash, u32 len)
+			    u64 key0, u64 key1, u32 hash, u32 len)
 {
-	u32 pos = (u32)(dir_mix64(((u64)hash << 32) ^ (u64)len)) & (slots - 1u);
+	u32 pos = (u32)(dir_mix64(key0 ^ key1 ^ ((u64)hash << 32) ^ (u64)len)) &
+		  (slots - 1u);
 
 	while (tab[pos].live != 0u &&
-	       (tab[pos].hash != hash || tab[pos].len != len))
+	       (tab[pos].key0 != key0 || tab[pos].key1 != key1 ||
+		tab[pos].hash != hash || tab[pos].len != len))
 		pos = (pos + 1u) & (slots - 1u);
 	return pos;
 }
@@ -523,7 +524,8 @@ static int dir_mask_tab_grow(void)
 	for (i = 0; i < g_mask_tab_slots; i++) {
 		if (g_mask_tab[i].live == 0u)
 			continue;
-		tab[dir_mask_tab_pos(tab, slots, g_mask_tab[i].hash,
+		tab[dir_mask_tab_pos(tab, slots, g_mask_tab[i].key0,
+				     g_mask_tab[i].key1, g_mask_tab[i].hash,
 				     g_mask_tab[i].len)] = g_mask_tab[i];
 	}
 	kvfree(g_mask_tab);
@@ -532,11 +534,11 @@ static int dir_mask_tab_grow(void)
 	return 0;
 }
 
-// The stored mask for this name, made once and kept for the module's life.
+// The stored mask for this name, made once per (token, name) and kept for the module's life.
 static int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
 				   const u8 **out);
 
-/* The same pool, asked with the token a set carries: the token decides the bytes of a mask, not its identity. */
+/* The same pool, asked with the token a set carries: a new token makes a new mask. */
 static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
 			     const u8 **out)
 {
@@ -546,15 +548,17 @@ static int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
 static int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
 				   const u8 **out)
 {
+	const u64 key0 = ((u64)key[0] << 32) | key[1];
+	const u64 key1 = ((u64)key[2] << 32) | key[3];
 	struct dir_mask_blob *blob;
 	u8 *bytes;
 	u32 pos;
 
 	if (g_mask_tab_slots != 0u) {
-		pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, hash, len);
+		pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, key0, key1,
+				       hash, len);
 		if (g_mask_tab[pos].live != 0u) {
 			*out = g_mask_tab[pos].bytes;
-			g_mask_reused++;
 			return 0;
 		}
 	}
@@ -565,8 +569,11 @@ static int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
 	if (bytes == NULL)
 		return -ENOMEM;
 	dir_mask_make(key, hash, len, bytes);
-	pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, hash, len);
+	pos = dir_mask_tab_pos(g_mask_tab, g_mask_tab_slots, key0, key1, hash,
+			       len);
 	blob = &g_mask_tab[pos];
+	blob->key0 = key0;
+	blob->key1 = key1;
 	blob->hash = hash;
 	blob->len = len;
 	blob->live = 1u;
@@ -1184,9 +1191,9 @@ static u32 dir_pair_hash(u32 app, u64 hash, u32 len)
  * mask bytes and the parent's hash(M); the hook turns those into two csel
  * choices, and the length is never touched.
  *
- * The mask pointer is into the published set. Replaced sets are retained, not
- * freed, because nd->last may still point at their bytes when lookup_slow()
- * reads it after this function (and the hook) has returned.
+ * The mask pointer lives in the module-lifetime mask pool so nd->last remains
+ * valid if lookup_slow() sleeps after this hook has returned; replaced sets
+ * themselves are released via RCU.
  */
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash)
@@ -1223,7 +1230,8 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 		 * lookup_slow() (d_alloc_parallel() copies it into a dentry, and sleeps waiting for one). This is
 		 * the one fact that decides whether the pool can be given back at teardown.
 		 */
-		g_mask_handed++;
+		if (READ_ONCE(g_mask_handed) == 0u)
+			WRITE_ONCE(g_mask_handed, 1u);
 	}
 	rcu_read_unlock();
 	return hit != 0u;
@@ -1419,6 +1427,27 @@ static int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	g->iop = iop;
 	g->dev = inode->i_sb->s_dev;
 	g->ino = inode->i_ino;
+	/*
+	 * If a names set is already live (e.g. KAUX_CMD_REFRESH after a new
+	 * user was added), build this parent's index immediately so lookups
+	 * into the new directory are hidden right away rather than waiting
+	 * for the next names stream.
+	 */
+	{
+		struct dir_names *cur = rcu_dereference_protected(
+			g_dir_names, lockdep_is_held(&g_dir_lock));
+
+		if (cur != NULL) {
+			struct dir_index *ix = dir_index_build(cur, dentry);
+
+			if (ix != NULL)
+				rcu_assign_pointer(g->idx, ix);
+			else
+				pr_warn_once(
+					"tosya: inode %llu has no name index; it hides nothing\n",
+					(unsigned long long)g->ino);
+		}
+	}
 	/*
 	 * The table is complete before any inode can point at it, and the record
 	 * is complete before a lookup can find it.
@@ -1721,11 +1750,10 @@ static void dir_guard_remove_all(void)
 		iput(g->inode);
 		dput(g->dentry);
 		/*
-		 * The index a lookup could still be reading is waiting for a grace
-		 * period of its own, not freed here.
+		 * All readers have drained past synchronize_rcu() and no writers run during
+		 * teardown, so the index pointer is exclusively owned here and freed via RCU.
 		 */
-		dir_index_free(rcu_dereference_protected(
-			g->idx, lockdep_is_held(&g_dir_sem)));
+		dir_index_free(rcu_dereference_protected(g->idx, 1));
 		kfree(g);
 		g_dir_guard[i] = NULL;
 	}

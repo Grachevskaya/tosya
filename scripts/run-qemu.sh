@@ -41,6 +41,9 @@ cp "$ko" "$root/root/tosya.ko"
 if [ -n "${TOSYA_QEMU_LOADER:-}" ]; then
   cp -f "$TOSYA_QEMU_LOADER" "$root/root/lkmloader"
 fi
+if [ -n "${TOSYA_QEMU_STATED:-}" ]; then
+  cp -f "$TOSYA_QEMU_STATED" "$root/root/stated"
+fi
 ( cd "$root/root" && find . | cpio -o -H newc --quiet > "../initramfs.cpio" )
 if [ -n "${TOSYA_QEMU_IMAGE:-}" ]; then
   cp -f "$TOSYA_QEMU_IMAGE" "$root/Image"

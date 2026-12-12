@@ -115,7 +115,7 @@ struct uid_pair { // 8 bytes: POLICY_WAY of them fill one cache line
 	u16 mask_id;
 };
 
-void policy_apply(const u32 *pairs, u32 npairs);
+int policy_apply(const u32 *pairs, u32 npairs);
 
 /*
  * Diagnostics sit behind a static key: when it is off the branch is patched to
@@ -367,6 +367,8 @@ void tosya_status_set_apks(unsigned int inodes, unsigned int expected,
 			   unsigned int failed);
 void tosya_status_set_hidden(unsigned int names, unsigned int guards);
 void tosya_status_set_hidden_failed(unsigned int failed);
+void tosya_status_inc_policy_updates(void);
+void tosya_status_inc_names_updates(void);
 void tosya_status_note(int error);
 
 int tosya_unlock_inode_install(void);

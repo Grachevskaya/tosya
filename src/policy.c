@@ -15,6 +15,7 @@
  * callers, but not for one caller.
  */
 #include <linux/atomic.h>
+#include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -181,8 +182,7 @@ struct layout {
 	struct uid_pair *tgt;
 	u64 *masks;
 	u16 *cid;
-	u32 nlines, shift, nclines, cshift, nmask_words, ntargets, nmasks,
-		mirror, probe;
+	u32 nlines, shift, nmask_words, ntargets, nmasks, mirror, probe;
 };
 /*
  * The buffers a layout is built in, kept between applies: they have the same size every
@@ -545,25 +545,39 @@ static void policy_publish(struct policy *np)
 	policy_release(old);
 }
 
-void policy_apply(const u32 *pairs, u32 npairs)
+int policy_apply(const u32 *pairs, u32 npairs)
 {
 	struct policy *np;
 	struct layout l = {};
-	struct apply_pair *tmp;
-	u32 *hid;
+	struct apply_pair *tmp = NULL;
+	u32 *hid = NULL;
 	u32 i, n = 0, wild = 0;
-	int nh, ok = 0;
+	int nh, ok = 0, rc = 0;
+
+	if (npairs > POLICY_MAX_PAIRS) {
+		pr_err("tosya: %u pair(s) exceeds cap %u; keeping previous policy\n",
+		       npairs, POLICY_MAX_PAIRS);
+		return -E2BIG;
+	}
+
+	if (npairs == 0) {
+		policy_publish(&g_empty);
+		pr_info("tosya: cleared policy\n");
+		return 0;
+	}
 
 	np = kzalloc(sizeof(*np), GFP_KERNEL);
 	if (!np)
-		return;
+		return -ENOMEM;
 
-	tmp = kcalloc(POLICY_MAX_PAIRS, sizeof(*tmp), GFP_KERNEL);
+	tmp = kvcalloc(npairs, sizeof(*tmp), GFP_KERNEL);
 	hid = kcalloc(POLICY_MAX_CALLERS, sizeof(*hid), GFP_KERNEL);
-	if (!tmp || !hid)
+	if (!tmp || !hid) {
+		rc = -ENOMEM;
 		goto out;
+	}
 
-	for (i = 0; i < npairs && n < POLICY_MAX_PAIRS; i++) {
+	for (i = 0; i < npairs; i++) {
 		u32 target = pairs[2 * i + 1];
 
 		if (target < 10000) // never hide target 0 or system uids
@@ -580,6 +594,7 @@ void policy_apply(const u32 *pairs, u32 npairs)
 	if (!n) {
 		policy_publish(&g_empty);
 		pr_info("tosya: cleared policy\n");
+		rc = 0;
 		goto out;
 	}
 
@@ -594,19 +609,23 @@ void policy_apply(const u32 *pairs, u32 npairs)
 	sort_pairs(tmp, n);
 
 	nh = build_hiders(tmp, n, hid);
-	if (nh < 0)
+	if (nh < 0) {
 		pr_err("tosya: more than %u callers; keeping previous policy\n",
 		       POLICY_MAX_CALLERS);
-	else if (layout_cids(&l, hid, (u32)nh))
+		rc = -ENOSPC;
+	} else if (layout_cids(&l, hid, (u32)nh)) {
 		pr_err("tosya: cannot lay out %d caller(s); keeping previous policy\n",
 		       nh);
-	else {
+		rc = -ENOMEM;
+	} else {
 		l.nmask_words = nh ? ((u32)nh + 63) / 64 : 1;
-		if (layout_targets(&l, tmp, n, hid, (u32)nh))
+		if (layout_targets(&l, tmp, n, hid, (u32)nh)) {
 			pr_err("tosya: cannot lay out %u pair(s); keeping previous policy\n",
 			       n);
-		else
+			rc = -ENOSPC;
+		} else {
 			ok = 1;
+		}
 	}
 
 	if (ok) {
@@ -663,18 +682,19 @@ out:
 	kfree(l.tgt);
 	kfree(l.cid);
 	kfree(hid);
-	kfree(tmp);
+	kvfree(tmp);
 
 	/* A layout that failed never filled np in, and the caller has already said why: only a
 	 * policy that is live has fields worth printing. */
 	if (!ok) {
 		kfree(np);
-		return;
+		return rc;
 	}
 
 	pr_info("tosya: injected %u pair(s), %u caller(s), %u line(s), %u mask word(s) in %u mask(s), probe %u, %s layout\n",
 		npairs, np->ncallers, np->nlines, np->nmask_words, l.nmasks,
 		np->nprobe, np->mirror ? "uid-hash" : "own-hash");
+	return 0;
 }
 
 /*

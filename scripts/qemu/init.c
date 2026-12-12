@@ -565,6 +565,46 @@ int main(void)
 		load("/tosya.ko");
 
 	/*
+	 * The state daemon, run the way the boot script runs it: as a program of its own, against a root of its own,
+	 * with the kernel half already loaded. It reports through its own log, which is printed here -- the point is
+	 * whether its netlink rendezvous with the kernel succeeds, since that is what tells userspace the socket name.
+	 */
+	if (cmdline_has("tosya.stated") && access("/stated", X_OK) == 0) {
+		pid_t pid;
+
+		mkdir("/stated-root", 0700);
+		int salt = open("/stated-root/.salt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (salt >= 0) {
+			unsigned char secret[32];
+			for (int i = 0; i < (int)sizeof(secret); i++)
+				secret[i] = (unsigned char)(i * 7 + 3);
+			(void)!write(salt, secret, sizeof(secret));
+			close(salt);
+		}
+		pid = fork();
+		if (pid == 0) {
+			setenv("STATED_ROOT", "/stated-root", 1);
+			setenv("STATED_PEER_UID", "0", 1);
+			execl("/stated", "stated", (char *)NULL);
+			printf("init: exec stated: %s\n", strerror(errno));
+			_exit(127);
+		}
+		sleep(4);
+		printf("init: stated log:\n");
+		int log = open("/stated-root/daemon.log", O_RDONLY);
+		if (log >= 0) {
+			char buf[4096];
+			ssize_t got = read(log, buf, sizeof(buf) - 1);
+			if (got > 0) {
+				buf[got] = '\0';
+				printf("%s", buf);
+			}
+			close(log);
+		}
+		kill(pid, SIGKILL);
+	}
+
+	/*
 	 * The ratio a native-root detector reads: syscall 45 is truncate on an unpatched kernel, and the
 	 * two shapes are a long absolute path and an empty one. The point of this module's fast path is
 	 * that it adds nothing that grows with the name, so the ratio must stay where the kernel puts it.

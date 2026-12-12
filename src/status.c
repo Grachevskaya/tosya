@@ -89,6 +89,16 @@ void tosya_status_set_hidden_failed(unsigned int failed)
 	g_status.hidden_failed = failed;
 }
 
+void tosya_status_inc_policy_updates(void)
+{
+	g_status.policy_updates++;
+}
+
+void tosya_status_inc_names_updates(void)
+{
+	g_status.names_updates++;
+}
+
 void tosya_status_note(int error)
 {
 	g_status.last_error = error;

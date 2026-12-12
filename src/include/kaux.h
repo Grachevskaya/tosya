@@ -34,7 +34,7 @@
 #endif
 
 #define KAUX_FAMILY_NAME "tosya"
-#define KAUX_FAMILY_VERSION 7u
+#define KAUX_FAMILY_VERSION 8u
 
 // One attribute carries the payload in either direction.
 enum {
@@ -76,6 +76,13 @@ enum {
 
 struct kaux_begin {
 	unsigned int kind; // KAUX_KIND_*
+};
+
+/* Optional flags on KAUX_CMD_END (absent or 0 = apply immediately). */
+#define KAUX_END_F_DEFER_DIR 0x1u
+
+struct kaux_end {
+	unsigned int flags;
 };
 
 struct kaux_batch {
@@ -161,6 +168,13 @@ struct kaux_status {
 	char setuid_tier[32];
 	// The name both halves use, four little endian words.
 	unsigned int token[4];
+	/*
+	 * Monotonic counters of completed policy and hidden-name streams, so
+	 * userspace can tell an empty-but-synced kernel apart from a freshly
+	 * loaded module instead of guessing from hidden_guards.
+	 */
+	unsigned int policy_updates;
+	unsigned int names_updates;
 };
 // the protocol's marker; "kaux" as bytes, kept as it is
 #define KAUX_STATUS_MAGIC 0x7875616bu
@@ -175,6 +189,7 @@ struct kaux_status {
 
 KAUX_STATIC_ASSERT(sizeof(struct kaux_begin) == 4,
 		   "kaux_begin is the wire image");
+KAUX_STATIC_ASSERT(sizeof(struct kaux_end) == 4, "kaux_end is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_batch) == 4,
 		   "kaux_batch is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_apk_rec) == 24,
@@ -183,5 +198,7 @@ KAUX_STATIC_ASSERT(sizeof(struct kaux_policy_rec) == 16,
 		   "kaux_policy_rec is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_name_rec) == 12,
 		   "kaux_name_rec is the wire image");
+KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 164,
+		   "kaux_status is the wire image");
 
 #endif
