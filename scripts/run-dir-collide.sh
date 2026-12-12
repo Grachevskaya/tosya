@@ -17,6 +17,10 @@
 #   --quick skips the 2^32 collision search and the RCU/lifetime scenarios.
 set -eu
 cd "$(dirname "$0")/.."
+system_path=$(command -p getconf PATH)
+export PATH="$system_path:$PATH"
+mkdir -p build
+export TMPDIR="$PWD/build"
 
 quick=0
 threads=8

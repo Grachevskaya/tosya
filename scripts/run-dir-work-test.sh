@@ -15,6 +15,10 @@
 #   --quick skips the scaling series.
 set -eu
 cd "$(dirname "$0")/.."
+system_path=$(command -p getconf PATH)
+export PATH="$system_path:$PATH"
+mkdir -p build
+export TMPDIR="$PWD/build"
 
 quick=0
 [ "${1:-}" = "--quick" ] && quick=1

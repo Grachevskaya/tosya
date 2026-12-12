@@ -34,8 +34,7 @@ stage=build/collide-stage
 mkdir -p "$root/root" "$stage"
 
 echo "== probe.ko ($kmi)"
-ln -sfn "$PWD/scripts/collide/probe.c" "$stage/probe.c"
-ln -sfn "$PWD/scripts/collide/Makefile" "$stage/Makefile"
+cp --remove-destination -p scripts/collide/{probe.c,Makefile} "$stage/"
 PATH="$clang_bin:$PATH" make -s -C "$ddk/kdir/$kmi" ARCH=arm64 LLVM=1 \
   CROSS_COMPILE=aarch64-linux-gnu- M="$PWD/$stage" modules
 cp "$stage/probe.ko" "$root/root/probe.ko"

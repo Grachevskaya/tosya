@@ -18,7 +18,10 @@ note() {
 # ---- C and C++ ------------------------------------------------------------
 mapfile -t cxx < <(git ls-files '*.c' '*.cc' '*.cpp' '*.h' '*.hpp')
 echo "clang-format: ${#cxx[@]} files"
-if ! diff=$(clang-format --dry-run -Werror "${cxx[@]}" 2>&1); then
+system_path=$(command -p getconf PATH)
+export PATH="$system_path:$PATH"
+clang_format=${CLANG_FORMAT:-clang-format}
+if ! diff=$("$clang_format" --dry-run -Werror "${cxx[@]}" 2>&1); then
   printf '%s\n' "$diff" | sed 's/^/  /'
   note 'clang-format found differences'
 fi
