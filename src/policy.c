@@ -20,6 +20,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/rcupdate.h>
+#include <linux/sort.h>
 /*
  * The DDK ships a trimmed header set, so this is declared here: the symbol
  * itself is exported (Module.symvers), it is only the declaration that lives in
@@ -95,24 +96,19 @@ static u32 policy_hash(u32 caller, u32 target, u32 shift);
 static u32 policy_index_mode(u32 target, u32 mirror, u32 shift);
 static u32 policy_subslot(u32 target);
 
+static int pair_compare(const void *left, const void *right)
+{
+	const struct apply_pair *a = left;
+	const struct apply_pair *b = right;
+
+	if (a->target != b->target)
+		return a->target < b->target ? -1 : 1;
+	return (a->caller > b->caller) - (a->caller < b->caller);
+}
+
 static void sort_pairs(struct apply_pair *a, u32 n)
 {
-	u32 i, j;
-
-	for (i = 1; i < n; i++) {
-		struct apply_pair key = a[i];
-
-		for (j = i; j > 0; j--) {
-			struct apply_pair *p = &a[j - 1];
-
-			if (p->target < key.target)
-				break;
-			if (p->target == key.target && p->caller <= key.caller)
-				break;
-			a[j] = *p;
-		}
-		a[j] = key;
-	}
+	sort(a, n, sizeof(*a), pair_compare, NULL);
 }
 /*
  * Read the uid hash formula out of find_user()'s own code: __uidhashfn,
@@ -204,20 +200,21 @@ static u32 g_mhash_size;
  * this by the full uid would leave the first user's masks under an id nobody
  * asks for, and that user's pairs would not be hidden.
  */
-static int build_hiders(struct apply_pair *p, u32 n, u32 *hid)
+static int build_hiders(struct apply_pair *p, u32 n, u32 *hid, u32 *seen)
 {
-	u32 i, j, nh = 0;
+	u32 i, nh = 0;
 
 	for (i = 0; i < n; i++) {
-		u32 c = p[i].caller % 100000u;
+		const u32 c = p[i].caller % 100000u;
+		const u32 mask = 1u << (c & 31u);
+		u32 *word;
 
 		if (c == 0) // caller==0 hides from everyone, no id needed
 			continue;
-		for (j = 0; j < nh; j++)
-			if (hid[j] == c)
-				break;
-		if (j < nh)
+		word = &seen[c >> 5];
+		if (*word & mask)
 			continue;
+		*word |= mask;
 		if (nh == POLICY_MAX_CALLERS)
 			return -1;
 		hid[nh++] = c;
@@ -336,8 +333,7 @@ static u16 tosya_mask_intern(u64 *pool, u32 *hash, u32 hsize, u32 *npool,
 	}
 }
 
-static int layout_targets(struct layout *l, struct apply_pair *p, u32 n,
-			  const u32 *hid, u32 nh)
+static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 {
 	struct uid_pair *tgt;
 	u64 *masks; // the interned caller masks, nmask_words each
@@ -486,21 +482,21 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n,
 		}
 
 		/*
-		 * The hider table is keyed by app id, not by uid: a policy carries
-		 * every user's uids and the lookups identify the caller by the app
-		 * id inside its uid, so comparing the full uid here would leave the
-		 * second user's pairs with no mask bit at all.
+		 * The caller table is keyed by app id, not uid. Its dense id also lets
+		 * each pair set the mask bit in constant time instead of scanning every
+		 * caller for the target.
 		 */
 		app = c % 100000u;
 		if (app == 0) {
 			tgt[last].repl_k |= POLICY_WILD_FLAG;
 			continue;
 		}
-		for (j = 0; j < nh; j++)
-			if (hid[j] == app)
-				break;
-		if (j < nh)
-			scratch[j >> 6] |= 1ULL << (j & 63);
+		if (app >= POLICY_APP_ID_MIN &&
+		    app < POLICY_APP_ID_MIN + POLICY_APP_ID_SPAN) {
+			j = l->cid[app - POLICY_APP_ID_MIN];
+			if (j != 0xffffu)
+				scratch[j >> 6] |= 1ULL << (j & 63);
+		}
 	}
 
 	l->tgt = tgt;
@@ -550,7 +546,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 	struct policy *np;
 	struct layout l = {};
 	struct apply_pair *tmp = NULL;
-	u32 *hid = NULL;
+	u32 *hid = NULL, *seen = NULL;
 	u32 i, n = 0, wild = 0;
 	int nh, ok = 0, rc = 0;
 
@@ -572,7 +568,8 @@ int policy_apply(const u32 *pairs, u32 npairs)
 
 	tmp = kvcalloc(npairs, sizeof(*tmp), GFP_KERNEL);
 	hid = kcalloc(POLICY_MAX_CALLERS, sizeof(*hid), GFP_KERNEL);
-	if (!tmp || !hid) {
+	seen = kcalloc((100000u + 31u) / 32u, sizeof(*seen), GFP_KERNEL);
+	if (!tmp || !hid || !seen) {
 		rc = -ENOMEM;
 		goto out;
 	}
@@ -608,7 +605,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 
 	sort_pairs(tmp, n);
 
-	nh = build_hiders(tmp, n, hid);
+	nh = build_hiders(tmp, n, hid, seen);
 	if (nh < 0) {
 		pr_err("tosya: more than %u callers; keeping previous policy\n",
 		       POLICY_MAX_CALLERS);
@@ -619,7 +616,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		rc = -ENOMEM;
 	} else {
 		l.nmask_words = nh ? ((u32)nh + 63) / 64 : 1;
-		if (layout_targets(&l, tmp, n, hid, (u32)nh)) {
+		if (layout_targets(&l, tmp, n)) {
 			pr_err("tosya: cannot lay out %u pair(s); keeping previous policy\n",
 			       n);
 			rc = -ENOSPC;
@@ -681,6 +678,7 @@ out:
 	kfree(l.masks);
 	kfree(l.tgt);
 	kfree(l.cid);
+	kfree(seen);
 	kfree(hid);
 	kvfree(tmp);
 
