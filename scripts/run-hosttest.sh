@@ -9,6 +9,19 @@
 # first bytes of a real packages.xml.
 set -eu
 cd "$(dirname "$0")/.."
+mkdir -p build
+export TMPDIR="$PWD/build"
+
+# A user-installed linker can shadow the host compiler's toolchain. Only retry
+# the toolchain probe, never a failed build or test.
+can_link_host_program() {
+  (ulimit -c 0; printf 'int main(void) { return 0; }\n' | cc -x c -o /dev/null -) 2>/dev/null
+}
+if ! can_link_host_program; then
+  echo 'Host link probe failed. Retrying with the system toolchain.' >&2
+  export PATH="$(command -p getconf PATH):$PATH"
+  can_link_host_program || { echo 'Cannot link a host program with cc.' >&2; exit 1; }
+fi
 
 out=build/policy_host_test
 cc -O1 -g -D_GNU_SOURCE -pthread -DTOSYA_HOST_TEST -I src -I scripts/hosttest -I src/include -o "$out" scripts/policy_host_test.c

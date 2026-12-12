@@ -537,16 +537,15 @@ static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
 /* ---- the assertions ---------------------------------------------------- */
 
 /*
- * Every protected inode points at the module's one table: that identity is what the
- * fast path compares, so three parents must be three pointers to the same copy, made
- * from the first parent's table. Teardown gives each inode its own table back.
+ * All parents in this fixture share one superblock and the first copy of
+ * its operations. Teardown gives each inode its original table back.
  */
 static void check_copies(void)
 {
 	int i;
 
 	for (i = 0; i < NPARENT; i++) {
-		CHECK(g_parent[i].i_op == &g_dir_iop,
+		CHECK(g_parent[i].i_op == &g_dir_iop[0],
 		      "every protected inode points at the one table");
 		CHECK(g_parent[i].i_op->lookup == tosya_lookup,
 		      "the table's lookup is the cold path");
