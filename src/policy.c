@@ -811,6 +811,14 @@ static __always_inline u32 policy_cid_by_app(u32 app, const struct policy *p)
  * per probed slot: ten for a policy with 600 callers, twenty for the two slots a policy that
  * size probes.
  */
+static __always_inline const u64 *mask_pool_for(const struct policy *p,
+						u16 mask_id)
+{
+	if (likely(p->nmask_words == 1))
+		return &p->mask_pool[mask_id];
+	return &p->mask_pool[(size_t)mask_id * p->nmask_words];
+}
+
 static u32 mask_bit(const u64 *m, u32 cid)
 {
 	const u32 w = (cid == POLICY_ID_NONE) ? 0 : (cid >> 6);
@@ -856,13 +864,24 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 	sl = &p->tgt[(size_t)unit * POLICY_WAY + sub];
 	if (p->nprobe == 1) {
 		eq = (sl->target == t);
-		bit = mask_bit(
-			&p->mask_pool[(size_t)sl->mask_id * p->nmask_words],
-			cid);
+		bit = mask_bit(mask_pool_for(p, sl->mask_id), cid);
 		hit = eq & bit & (cid != POLICY_ID_NONE);
 		wild = eq & ((u32)sl->repl_k >> 15);
 		rk = eq ? ((u32)sl->repl_k & ((1u << POLICY_REPL_BITS) - 1)) :
 			  0;
+	} else if (likely(p->nmask_words == 1)) {
+		for (k = 0; k < p->nprobe; k++) {
+			const u32 line = (unit + k) & (p->nlines - 1);
+
+			sl = &p->tgt[(size_t)line * POLICY_WAY + sub];
+			eq = (sl->target == t);
+			bit = mask_bit(&p->mask_pool[sl->mask_id], cid);
+			hit |= eq & bit & (cid != POLICY_ID_NONE);
+			wild |= eq & ((u32)sl->repl_k >> 15);
+			rk |= eq ? ((u32)sl->repl_k &
+				    ((1u << POLICY_REPL_BITS) - 1)) :
+				   0;
+		}
 	} else {
 		for (k = 0; k < p->nprobe; k++) {
 			const u32 line = (unit + k) & (p->nlines - 1);
