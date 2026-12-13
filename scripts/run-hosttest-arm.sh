@@ -29,12 +29,8 @@ command -v "$qemu" >/dev/null || { echo "missing $qemu" >&2; exit 1; }
 "$qemu" build/arm_policy
 
 "$cc" "${flags[@]}" -Wall -Wextra -Wno-unused-function -I src -I src/include -I scripts \
-  -o build/arm_inline scripts/inline_reloc_test.c src/inline.c src/inline_entry.c
-"$qemu" build/arm_inline
-
-"$cc" "${flags[@]}" -DTOSYA_HOST_TEST -I src -I src/include -I scripts/hosttest \
-  -o build/arm_tiers scripts/tiers_test.c
-"$qemu" build/arm_tiers
+  -o build/arm_callsite scripts/callsite_test.c src/callsite.c
+"$qemu" build/arm_callsite
 
 python3 scripts/extract_shadow.py
 "$cc" -DTOSYA_SHADOW_TEST "${flags[@]}" -I build -I src/include -I scripts/hosttest \

@@ -681,7 +681,8 @@ static bool shadow_armed(struct inode *inode)
  * the super block is: an inode evicted by that iput() runs the filesystem's ->evict_inode, which
  * is where tosya_apk_shadow_reclaim() takes the very lock this call is not holding.
  */
-static void shadow_sweep_one(const struct tosya_shadow_key *key, bool locked)
+static void __nocfi shadow_sweep_one(const struct tosya_shadow_key *key,
+				     bool locked)
 {
 	const struct file_operations *cur;
 	struct super_block *sb;

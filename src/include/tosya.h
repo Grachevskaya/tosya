@@ -238,8 +238,6 @@ bool tosya_tag_pending(void);
 
 struct pt_regs;
 
-typedef long (*tosya_syscall_t)(const struct pt_regs *);
-
 #include <linux/rcupdate.h>
 
 /*
@@ -349,16 +347,8 @@ bool tosya_tag_isset(void);
 void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid);
 
 /*
- * The setuid hook (see lsm.c): where the kernel hands both creds over at the
- * commit, the syscall table is not touched for the id setters at all. Returns
- * non-zero when the syscall table has to keep them.
- */
-int tosya_lsm_install(void);
-void tosya_lsm_remove(void);
-
-/*
- * The status the userspace half reads over netlink (include/kaux.h). hooks.c owns it,
- * lsm.c and the hook table fill it in as they go.
+ * The status the userspace half reads over netlink (include/kaux.h). hooks.c
+ * fills it in as the callsite hooks install.
  */
 struct kaux_status;
 void tosya_status_get(struct kaux_status *out);
@@ -373,23 +363,23 @@ void tosya_status_inc_policy_updates(void);
 void tosya_status_inc_names_updates(void);
 void tosya_status_note(int error);
 
-int tosya_unlock_inode_install(void);
-int tosya_lookup_fast_install(void);
-int tosya_evict_inode_install(void);
-
 int policy_init(void);
 void policy_free(void);
 
 int hooks_install(void);
 void hooks_remove(void);
 
-/* Bulk writes for unpublished clones and legacy data slots, not live entry
- * instructions. A failed bulk write can have changed a prefix. */
-int tosya_patch_text(void *dst, const void *src, size_t len, bool sync);
-/* Compare and publish one aligned kernel instruction while CPUs are stopped.
- * A nonzero return means this operation did not change the instruction. */
+struct tosya_insn_patch {
+	void *addr;
+	u32 expected;
+	u32 replacement;
+};
+
+/* Compare and publish aligned kernel instructions atomically while CPUs are
+ * stopped. A nonzero return means no instruction was modified. */
 int tosya_patch_insn(void *dst, u32 expected, u32 replacement);
-bool tosya_inline_active(void);
+int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count);
+bool tosya_text_range(unsigned long *start, unsigned long *end);
 
 // Read kernel text through the nofault copy, for diagnostics only.
 bool tosya_read(const void *src, void *dst, size_t len);

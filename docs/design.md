@@ -5,81 +5,43 @@
 One file per mechanism, so that what can be swapped is a swap of a file and not of an `if`:
 
 ```
-inline_hooks.c    find_user / cap_task_fix_setuid hooks, one-instruction entry publication,
-                  policy/identity handling, and permanent module references
-table_hooks.c     the two mechanisms that rewrite sys_call_table entries, one for the uid
-                  queries and one for the id setters, plus that table plumbing itself
+callsite.c        unified ARM64 callsite BL hook engine: single-pass .text scan,
+                  shared RO/X near-island veneers, and batch stop_machine publication
+inline_alloc.c    private near-island page allocation and RW/NX to RO/X sealing
+hooks.c           all five callsite BL handlers (find_user, commit_creds, lookup_fast,
+                  unlock_new_inode, evict) and nameidata offset discovery
+patch.c           kallsyms resolution, safe text reads, and atomic batch instruction patching
 inode_hook.c      the apk side: registered application APKs have ->open replaced
 dir_hook.c        protected data directories: a per-inode i_op copy whose ->lookup hides a name
-lsm.c             the task_fix_setuid LSM fallback, before the credential commit
-inline_entry.c    a short original-call trampoline, returning to the native function body
-inline_alloc.c    private near-island pages, runtime allocation and RW/NX to RO/X sealing
-inline.c          the relocator and branch encoder
-tiers.c           the walk: try a family's mechanisms in order, remember what won
 tag.c status.c    the identity record, and what the module reports about itself
 policy.c          the rules, and the query the hooks ask
-hooks.c           the two families and their order
 ```
 
-## Mechanisms and their order
+## Unified callsite BL hook
 
-There are two questions, and more than one mechanism can answer each of them. Which one works
-depends on the kernel it was not built for, so each mechanism is a struct with the order it wants to
-be tried in, one definition in its own file, and one line in the table in `tiers.c`. The runner walks
-a family in that order until one installs; a mechanism that fails says so and the next one is tried.
+All kernel function interceptions use one mechanism: rewriting direct `BL` instructions in core
+kernel text (`[_stext, _etext)`) that target the hooked symbol.
 
-| family | order | mechanism | answers from |
-| --- | --- | --- | --- |
-| uid queries | 10 | `inline find_user` | an entry hook plus the original `find_user` body |
-| uid queries | 20 | `syscall tables` | the four entries in `sys_call_table` (and their 32-bit numbers) |
-| setuid | 10 | `inline cap_task_fix_setuid` | an entry hook plus the original capability callback |
-| setuid | 20 | `lsm task_fix_setuid` | the LSM hook itself, taken by replacing its pointer or static call |
-| setuid | 30 | `syscall setters` | the six setters in both syscall tables |
+| target | role |
+| --- | --- |
+| `find_user` | UID existence queries (`getpriority`, `setpriority`, `ioprio_get`, `ioprio_set`) |
+| `commit_creds` | identity birth tracking when a process commits new credentials |
+| `lookup_fast` | fast dcache walk masking for hidden package data directories |
+| `unlock_new_inode` | shadow newly instantiated APK/lib inodes before unlock |
+| `evict` | reclaim shadow records when inodes are evicted |
 
-The order is data: moving a mechanism is one number. A mechanism can also be forced, which is how
-the table above is checked on a device -- a forced run tries only what it names, so that a failure
-is reported rather than quietly replaced:
+The original function bodies are never modified or relocated: no displaced-prefix trampoline,
+no PAC/BTI prologue re-signing, no syscall table patching, and no LSM hook list patching.
+Each handler calls the native function directly through a `__nocfi` wrapper using its resolved
+raw symbol address.
 
-```
-/data/adb/ksud insmod /data/local/tmp/tosya.ko 'uid_tier=inline setuid_tier=inline'
-```
-
-With both inline tiers selected successfully, neither family changes syscall table entries. Auto
-selection still permits the fallbacks above; forcing both tiers prevents that fallback, but a loaded
-module alone does not prove either tier installed. Check the reported mechanisms and errors.
-
-The inline implementation copies one or two entry instructions from the running function into a
-short trampoline, then branches back to the native body. Including its synthetic `BTI c`, the
-trampoline occupies at most 16 bytes. Internal branches, alternatives and exception-table addresses
-in the remainder keep their original locations; whole-function relocation is not used.
-
-The live patch is one aligned four-byte `B`. A leading `BTI c/jc` or `PACIASP/PACIBSP` remains in
-place, with the following instruction patched instead. When entry PAC has already signed LR, the
-matching assembly stub authenticates it at the original SP before entering C. The original-call
-trampoline replays the displaced prefix with its own call's LR, then resumes the native body.
-The direct path's trampolines and stubs live in executable, non-writable module text.
-
-If either direct branch exceeds A64's approximately ±128 MiB range, a private page near the
-kernel target holds an entry veneer and the original-prefix trampoline. A single `B` reaches the
-island; its LDR/BR veneer enters the module stub. The module's original-call alias uses another
-LDR/BR to reach the island trampoline, whose final B resumes the native body. Both veneers use
-ABI scratch x16 and preserve LR, SP, NZCV and arguments. The island is filled RW/NX and sealed
-RO/X before publication; an unpublished page can be freed, but a published page stays pinned.
-The entire kernel image is excluded from allocation. Missing nearby space or required permission,
-cache or allocation helpers causes refusal.
-
-Missing symbols or patch helpers, unrecognized entry instructions, unsafe branches/address-taking
-into the displaced prefix, and unresolvable indirect control flow cause refusal. The scanner requires a complete
-symbol-bounded snapshot of at most 1024 bytes and assumes normal compiler function-entry calls;
-it cannot discover arbitrary external jumps into a function's interior. This adapts to runtime code
-without a firmware profile, but it is not a universal KMI contract. The internal symbols and accepted
-instruction shapes can differ between vendor kernels.
-
-When neither family installs, initialization skips task identity priming. Module load success
-still means its status endpoint is available, not that a hook necessarily installed.
-
-The registry remains an explicit table: module linker sections cannot rely on Kbuild with LTO
-providing `__start_`/`__stop_` symbols.
+If any call site cannot reach its handler within ARM64's ±128 MiB `BL` range, a single shared
+near-island page (allocated RW/NX outside the kernel image and sealed RO/X before publication)
+holds 16-byte `LDR x16, #8; BR x16; .quad target` veneers. `BR x16` preserves `LR`, `SP`,
+arguments, `NZCV`, and Shadow Call Stack (`x18`), and lands on `BTI c` / `PAC*SP`. All
+rewritten `BL` instructions are verified and published atomically in a single `stop_machine()`
+pass via `aarch64_insn_patch_text_nosync()`, with a permanent module reference held prior to
+publication.
 
 ## Queries
 

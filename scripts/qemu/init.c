@@ -655,11 +655,25 @@ int main(void)
 	 */
 	mkdir("/dev/block", 0755);
 	mkdir("/dev/block/by-name", 0755);
-	ueventd_by_name("nvme0n1p1", "nvme0n1p1");
-	symlink("/dev/nvme0n1p1", "/dev/block/by-name/userdata");
-	rc = mount("/dev/block/by-name/userdata", "/work", "ext4", 0, NULL);
-	if (rc)
-		rc = mount("/dev/nvme0n1p1", "/work", "ext4", 0, NULL);
+	{
+		const char *blk = "/dev/nvme0n1p1";
+
+		if (ueventd_by_name("nvme0n1p1", "nvme0n1p1") != 0) {
+			blk = "/dev/sda1";
+			for (i = 0; i < 100; i++) {
+				if (access("/sys/class/block/sda1/dev", F_OK) ==
+				    0)
+					break;
+				usleep(50000);
+			}
+			ueventd_by_name("sda1", "sda1");
+		}
+		symlink(blk, "/dev/block/by-name/userdata");
+		rc = mount("/dev/block/by-name/userdata", "/work", "ext4", 0,
+			   NULL);
+		if (rc)
+			rc = mount(blk, "/work", "ext4", 0, NULL);
+	}
 	printf("init: by-name/userdata on /work: %s\n",
 	       rc ? strerror(errno) : "ok");
 	/*

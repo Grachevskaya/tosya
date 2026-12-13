@@ -1,108 +1,350 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * hooks.c - the two questions, and the order the mechanisms are tried in.
+ * hooks.c - unified callsite BL hooks for all kernel interception points.
  *
- * How a uid with no processes is reported, and where an identity change is seen:
- * each has a family of mechanisms that can answer it, each mechanism registers
- * itself with the order it wants (tiers.c reads the registry), and this file is
- * what starts the walk, names the winner in the log, and takes everything back
- * at unload. The mechanisms live in the files named after them:
+ * Every kernel hook uses the same mechanism (callsite.c): rewrite direct BL
+ * instructions in core kernel text targeting the symbol, leaving the original
+ * function body untouched:
  *
- *   inline_hooks.c   short entry hooks for find_user / cap_task_fix_setuid
- *   table_hooks.c    the uid queries / the id setters in sys_call_table
- *   lsm.c            the LSM hook the kernel hands both creds to
+ *   find_user        UID existence queries (getpriority/setpriority/ioprio)
+ *   commit_creds     identity birth tracking on credential commit
+ *   lookup_fast      fast dcache walk masking for hidden data directories
+ *   unlock_new_inode shadow newly instantiated APK/lib inodes
+ *   evict            reclaim shadow records when inodes are evicted
  */
 #include <linux/cred.h>
+#include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/namei.h>
 #include <linux/sched.h>
-#include <linux/string.h>
-#include <linux/syscalls.h>
 #include <linux/uidgid.h>
 #include <linux/user.h>
-#include <linux/version.h>
 
 #include "tosya.h"
+#include "callsite.h"
 #include "kaux.h"
-#include "tier.h"
 
-static char *tosya_uid_tier = "";
-static char *tosya_setuid_tier = "";
-module_param_named(uid_tier, tosya_uid_tier, charp, 0644);
-MODULE_PARM_DESC(uid_tier,
-		 "force a mechanism for the uid queries: inline, tables");
-module_param_named(setuid_tier, tosya_setuid_tier, charp, 0644);
-MODULE_PARM_DESC(
-	setuid_tier,
-	"force a mechanism for the identity change: inline, lsm, setters");
+enum {
+	HOOK_FIND_USER = 0,
+	HOOK_COMMIT_CREDS,
+	HOOK_LOOKUP_FAST,
+	HOOK_UNLOCK_NEW_INODE,
+	HOOK_EVICT,
+	HOOK_COUNT,
+};
+
+static struct user_struct *tosya_find_user_hook(kuid_t uid);
+static int tosya_commit_creds_hook(struct cred *new);
+static struct dentry *tosya_lookup_fast_hook(void *nd, void *a1, void *a2);
+static void tosya_unlock_inode_hook(struct inode *inode);
+static void tosya_evict_hook(struct inode *inode);
+
+static struct tosya_callsite_hook g_hooks[HOOK_COUNT] = {
+	[HOOK_FIND_USER] = {
+		.name = "find_user",
+		.hook = (unsigned long)tosya_find_user_hook,
+	},
+	[HOOK_COMMIT_CREDS] = {
+		.name = "commit_creds",
+		.hook = (unsigned long)tosya_commit_creds_hook,
+	},
+	[HOOK_LOOKUP_FAST] = {
+		.name = "lookup_fast",
+		.hook = (unsigned long)tosya_lookup_fast_hook,
+	},
+	[HOOK_UNLOCK_NEW_INODE] = {
+		.name = "unlock_new_inode",
+		.hook = (unsigned long)tosya_unlock_inode_hook,
+	},
+	[HOOK_EVICT] = {
+		.name = "evict",
+		.hook = (unsigned long)tosya_evict_hook,
+	},
+};
+
+/*
+ * Native call-through wrappers. Original function bodies are untouched;
+ * __nocfi avoids cross-unit CFI mismatches on raw kallsyms addresses.
+ */
+typedef struct user_struct *(*find_user_fn)(kuid_t);
+typedef int (*commit_creds_fn)(struct cred *);
+typedef struct dentry *(*lookup_fast_fn)(void *, void *, void *);
+typedef void (*inode_fn)(struct inode *);
+
+static noinline struct user_struct *__nocfi orig_find_user(kuid_t uid)
+{
+	return ((find_user_fn)g_hooks[HOOK_FIND_USER].orig)(uid);
+}
+
+static noinline int __nocfi orig_commit_creds(struct cred *new)
+{
+	return ((commit_creds_fn)g_hooks[HOOK_COMMIT_CREDS].orig)(new);
+}
+
+static noinline struct dentry *__nocfi orig_lookup_fast(void *nd, void *a1,
+							void *a2)
+{
+	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
+}
+
+static noinline void __nocfi orig_unlock_new_inode(struct inode *inode)
+{
+	((inode_fn)g_hooks[HOOK_UNLOCK_NEW_INODE].orig)(inode);
+}
+
+static noinline void __nocfi orig_evict(struct inode *inode)
+{
+	((inode_fn)g_hooks[HOOK_EVICT].orig)(inode);
+}
+
+__attribute__((hot)) static noinline struct user_struct *
+tosya_find_user_hook(kuid_t uid)
+{
+	const u32 replacement = policy_query((u32)__kuid_val(uid));
+	const u32 query =
+		(u32)tosya_select(replacement, __kuid_val(uid), replacement);
+	struct user_struct *real = orig_find_user(KUIDT_INIT(query));
+	struct user_struct *drop =
+		(struct user_struct *)(unsigned long)tosya_select(
+			(unsigned long)real, 0, replacement);
+
+	if (unlikely(drop)) {
+		free_uid(drop);
+		return NULL;
+	}
+	return real;
+}
+
+__attribute__((hot)) static noinline int
+tosya_commit_creds_hook(struct cred *new)
+{
+	u32 before, after;
+	bool interesting;
+	int ret;
+
+	if (tosya_tag_isset())
+		return orig_commit_creds(new);
+	before = (u32)__kuid_val(current_fsuid());
+	after = (u32)__kuid_val(new->fsuid);
+	interesting = before == 0 || (before % 100000u) >= TOSYA_APP_MIN;
+	ret = orig_commit_creds(new);
+	if (ret == 0 && interesting && (after % 100000u) >= TOSYA_APP_MIN) {
+		tosya_tag_adopt(before, after);
+		tosya_tag_note(0, 0, before, after);
+	}
+	return ret;
+}
+
+/*
+ * Locate nd->last inside lookup_fast() without depending on private fs/namei.c
+ * struct layout: lookup_fast() passes &nd->last as x1 to __d_lookup_rcu() /
+ * __d_lookup() and loads nd->flags at nd + off + 0x28.
+ */
+#define TOSYA_LOOKUP_SCAN_MAX 2048u
+#define TOSYA_A64_INSN 4u
+#define TOSYA_A64_ADD_IMM 0x91000000u
+#define TOSYA_A64_ADD_IMM_MASK 0xff000000u
+#define TOSYA_A64_MOV_X 0xaa0003e0u
+#define TOSYA_A64_MOV_X_MASK 0xffe0ffe0u
+#define TOSYA_A64_LDRB_IMM 0x39400000u
+#define TOSYA_A64_LDRW_IMM 0xb9400000u
+#define TOSYA_A64_LDR_IMM_MASK 0xffc00000u
+
+static bool tosya_nd_last_offset(u32 *out)
+{
+	static u32 source[TOSYA_LOOKUP_SCAN_MAX / TOSYA_A64_INSN];
+	unsigned long addr, size, dlookup, dlookup_rcu;
+	u32 alias, x1_off, off = 0;
+	size_t words, i;
+	bool found = false;
+
+	if (!tosya_symbol_range("lookup_fast", &addr, &size))
+		return false;
+	if (size > TOSYA_LOOKUP_SCAN_MAX)
+		size = TOSYA_LOOKUP_SCAN_MAX;
+	size &= ~(unsigned long)(TOSYA_A64_INSN - 1u);
+	if (size < 8u * TOSYA_A64_INSN ||
+	    !tosya_read((const void *)addr, source, size))
+		return false;
+
+	dlookup = tosya_lookup_raw("__d_lookup");
+	dlookup_rcu = tosya_lookup_raw("__d_lookup_rcu");
+	words = size / TOSYA_A64_INSN;
+
+	alias = 1u;
+	x1_off = ~0u;
+	for (i = 0; i < words; i++) {
+		const u32 insn = source[i];
+		const u32 rd = insn & 31u;
+		const u32 rn = (insn >> 5) & 31u;
+
+		if ((insn & TOSYA_A64_MOV_X_MASK) == TOSYA_A64_MOV_X) {
+			const u32 rm = (insn >> 16) & 31u;
+
+			if (alias & (1u << rm)) {
+				alias |= 1u << rd;
+				if (rd == 1u)
+					x1_off = 0;
+			} else {
+				alias &= ~(1u << rd);
+				if (rd == 1u)
+					x1_off = ~0u;
+			}
+			continue;
+		}
+		if ((insn & TOSYA_A64_ADD_IMM_MASK) == TOSYA_A64_ADD_IMM &&
+		    !(insn & (1u << 22))) {
+			const u32 imm = (insn >> 10) & 0xfffu;
+
+			if (alias & (1u << rn)) {
+				alias |= 1u << rd;
+				if (rd == 1u)
+					x1_off = imm;
+			} else {
+				alias &= ~(1u << rd);
+				if (rd == 1u)
+					x1_off = ~0u;
+			}
+			continue;
+		}
+		if (arm64_is_bl(insn)) {
+			const unsigned long pc = addr + i * TOSYA_A64_INSN;
+			const unsigned long target = arm64_bl_target(pc, insn);
+
+			if ((target == dlookup || target == dlookup_rcu) &&
+			    x1_off != ~0u && x1_off >= 8u && x1_off <= 512u &&
+			    !(x1_off & 7u)) {
+				off = x1_off;
+				found = true;
+			}
+			continue;
+		}
+		if (rd != 31u) {
+			alias &= ~(1u << rd);
+			if (rd == 1u)
+				x1_off = ~0u;
+		}
+	}
+
+	alias = 1u;
+	for (i = 0; found && i < words; i++) {
+		const u32 insn = source[i];
+		const u32 rd = insn & 31u;
+		const u32 rn = (insn >> 5) & 31u;
+
+		if ((insn & TOSYA_A64_MOV_X_MASK) == TOSYA_A64_MOV_X) {
+			const u32 rm = (insn >> 16) & 31u;
+
+			if (alias & (1u << rm))
+				alias |= 1u << rd;
+			else
+				alias &= ~(1u << rd);
+			continue;
+		}
+		if ((insn & TOSYA_A64_LDR_IMM_MASK) == TOSYA_A64_LDRB_IMM ||
+		    (insn & TOSYA_A64_LDR_IMM_MASK) == TOSYA_A64_LDRW_IMM) {
+			const u32 imm = (insn >> 10) & 0xfffu;
+
+			if ((alias & (1u << rn)) &&
+			    (imm == off + 0x28u || imm == off + 0x29u))
+				goto confirmed;
+		}
+		if (rd != 31u)
+			alias &= ~(1u << rd);
+	}
+	return false;
+
+confirmed:
+	*out = off;
+	pr_info("tosya: lookup_fast's nd->last is at +%#x (checked against nd->flags)\n",
+		off);
+	return true;
+}
+
+static u32 g_nd_last_off;
+
+static noinline struct dentry *tosya_lookup_fast_hook(void *nd, void *a1,
+						      void *a2)
+{
+	struct qstr *last = (struct qstr *)((u8 *)nd + g_nd_last_off);
+	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
+	struct qstr asked = *last;
+	const u8 *mask_bytes;
+	u32 mask_hash;
+	bool hit;
+
+	hit = tosya_dir_walk_last(parent, &asked, &mask_bytes, &mask_hash);
+	last->name = hit ? mask_bytes : last->name;
+	last->hash = hit ? mask_hash : last->hash;
+	return orig_lookup_fast(nd, a1, a2);
+}
+
+__attribute__((hot)) static noinline void
+tosya_unlock_inode_hook(struct inode *inode)
+{
+	orig_unlock_new_inode(inode);
+	tosya_apk_shadow_apply(inode);
+}
+
+static noinline void tosya_evict_hook(struct inode *inode)
+{
+	tosya_apk_shadow_reclaim(inode);
+	orig_evict(inode);
+}
 
 int hooks_install(void)
 {
-	int uid, setuid;
+	int installed;
 
 	if (tosya_patch_init())
 		return 0;
 
-	/*
-	 * The uid queries come first: they are the question every one of those
-	 * syscalls asks on its USER lookup path. One find_user entry hook serves
-	 * the native and compat callers.
-	 */
-	/*
-	 * One walk hook, one preparation: lookup_fast() turns a hidden name into
-	 * its mask and the entry's hash(M) before the dcache is asked. A miss then
-	 * takes the ordinary slow path, where the replaced ->lookup leaves the
-	 * negative entry; the old __d_lookup_rcu/__d_lookup/full_name_hash hooks
-	 * are gone with the design that needed them.
-	 */
-	if (tosya_lookup_fast_install())
-		pr_warn("tosya: the fast walk is not filtered\n");
-	if (tosya_unlock_inode_install())
-		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
-	if (tosya_evict_inode_install())
-		pr_warn("tosya: the inode reclaim hook is not in place; records are never given back\n");
-
-	uid = tosya_tier_install(TOSYA_TIER_UID, tosya_uid_tier);
-	tosya_status_set_uid_tier(tosya_tier_name(TOSYA_TIER_UID));
-	if (uid)
-		pr_err("tosya: no mechanism on this kernel can answer the uid queries\n");
-	else
-		pr_info("tosya: uid queries are answered by %s\n",
-			tosya_tier_name(TOSYA_TIER_UID));
-
-	/*
-	 * Then the identity changes. A kernel where nothing can watch them gets a
-	 * module that hides callers but never learns about new ones, and says so
-	 * loudly.
-	 */
-	setuid = tosya_tier_install(TOSYA_TIER_SETUID, tosya_setuid_tier);
-	tosya_status_set_setuid_tier(tosya_tier_name(TOSYA_TIER_SETUID));
-	if (setuid) {
-		pr_err("tosya: identity changes are NOT watched on this kernel\n");
-		tosya_status_note(-ENODEV);
-	} else {
-		pr_info("tosya: id changes are watched by %s\n",
-			tosya_tier_name(TOSYA_TIER_SETUID));
+	if (!tosya_nd_last_offset(&g_nd_last_off)) {
+		pr_warn("tosya: lookup_fast's nameidata layout cannot be confirmed; the walk is not filtered\n");
+		g_hooks[HOOK_LOOKUP_FAST].hook = 0;
 	}
 
-	/* No installed family can use these tags if both attempts failed. Leave
-	 * existing tasks untouched so a diagnostics-only load can be unloaded
-	 * without leaving identity bits behind in thread_info.flags. */
-	if (uid && setuid)
+	installed = tosya_callsite_install_all(g_hooks, ARRAY_SIZE(g_hooks));
+	if (installed < 0) {
+		tosya_status_note(installed);
+		return 0;
+	}
+
+	tosya_status_set_hooks_expected(0, 0);
+
+	if (g_hooks[HOOK_FIND_USER].patched > 0) {
+		tosya_status_set_uid_tier("callsite find_user");
+	} else {
+		tosya_status_set_uid_tier(NULL);
+		tosya_status_note(-ENODEV);
+		pr_err("tosya: find_user callsite hook did not install\n");
+	}
+
+	if (g_hooks[HOOK_COMMIT_CREDS].patched > 0) {
+		tosya_status_set_setuid_tier("callsite commit_creds");
+	} else {
+		tosya_status_set_setuid_tier(NULL);
+		tosya_status_note(-ENODEV);
+		pr_err("tosya: commit_creds callsite hook did not install\n");
+	}
+
+	if (g_hooks[HOOK_LOOKUP_FAST].patched == 0)
+		pr_warn("tosya: the fast walk is not filtered\n");
+	if (g_hooks[HOOK_UNLOCK_NEW_INODE].patched == 0)
+		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
+	if (g_hooks[HOOK_EVICT].patched == 0)
+		pr_warn("tosya: the inode reclaim hook is not in place; records are never given back\n");
+
+	if (g_hooks[HOOK_FIND_USER].patched == 0 &&
+	    g_hooks[HOOK_COMMIT_CREDS].patched == 0)
 		return 0;
 
-	tosya_tag_prime(); // give the processes that already run their tag
-	return 1;
+	tosya_tag_prime();
+	return installed;
 }
 
 void hooks_remove(void)
 {
-	/*
-	 * Published inline hooks pin the module and never reach normal unload.
-	 * Otherwise revert the uid family, release APK records, then revert the
-	 * setuid family (the LSM slot or syscall setters).
-	 */
-	tosya_tier_revert(TOSYA_TIER_UID);
 	tosya_apk_remove();
-	tosya_tier_revert(TOSYA_TIER_SETUID);
 }

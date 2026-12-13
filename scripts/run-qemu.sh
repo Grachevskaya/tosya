@@ -69,14 +69,26 @@ extra=()
 if [ -n "${TOSYA_QEMU_ICOUNT:-}" ]; then
   extra=(-accel "tcg,thread=single" -icount "shift=${TOSYA_QEMU_ICOUNT},sleep=off" -rtc clock=vm)
 fi
+disk_args=()
+if grep -q '^CONFIG_BLK_DEV_NVME=y$' "$ddk/kdir/$kmi/.config" 2>/dev/null; then
+  disk_args=(
+    -device pcie-root-port,id=pcie_port1,chassis=1,slot=1
+    -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1
+    -drive "file=$img,if=none,id=hd_user,format=raw,file.locking=off"
+    -device nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,nguid=12345678123412341234123412341234,eui64=0x0011223344556677
+  )
+else
+  disk_args=(
+    -device qemu-xhci,id=xhci
+    -drive "file=$img,if=none,id=hd_user,format=raw,file.locking=off"
+    -device usb-storage,bus=xhci.0,drive=hd_user
+  )
+fi
 timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 "${extra[@]}" \
   -kernel "$root/Image" -initrd "$root/initramfs.cpio" \
-  -device pcie-root-port,id=pcie_port1,chassis=1,slot=1 \
-  -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1 \
-  -drive file="$img",if=none,id=hd_user,format=raw,file.locking=off \
-  -device nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,nguid=12345678123412341234123412341234,eui64=0x0011223344556677 \
+  "${disk_args[@]}" \
   -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 ${TOSYA_CMDLINE:-}" \
-  -nographic -no-reboot | tee "$root/console.log"
+  -nographic -no-reboot < /dev/null | tee "$root/console.log"
 
 # A clean shutdown alone says nothing about the guest assertions.
 case " ${TOSYA_CMDLINE:-} " in
