@@ -57,7 +57,6 @@ struct tosya_callsite_hook {
  * errno on fatal setup/publication failure.
  */
 int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count);
-bool tosya_callsite_active(void);
 #endif
 
 #endif

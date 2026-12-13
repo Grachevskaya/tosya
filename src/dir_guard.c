@@ -50,15 +50,6 @@ u32 g_dir_stage_stream_n;
 u32 g_dir_stage_stream_names_n;
 bool g_dir_stage_published;
 
-static bool dir_ent_is(const struct dir_names *s, u32 idx, const u8 *name,
-		       u32 len, u64 hash)
-{
-	const struct dir_ent *e = &s->ent[idx];
-
-	return e->hash == hash && e->len == len &&
-	       memcmp(s->arena + e->name_off, name, len) == 0;
-}
-
 static struct dir_guard *dir_guard_of(struct inode *dir);
 static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags);
@@ -110,14 +101,6 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 static inline bool dir_iop_is_ours(const struct inode_operations *iop)
 {
 	return iop >= &g_dir_iop[0] && iop < &g_dir_iop[g_dir_fs];
-}
-
-static inline const struct inode_operations *
-dir_iop_original(const struct inode_operations *iop)
-{
-	if (!dir_iop_is_ours(iop))
-		return NULL;
-	return READ_ONCE(g_dir_iop_orig[iop - &g_dir_iop[0]]);
 }
 
 /* Return or allocate the per-superblock i_op copy with ->lookup = tosya_lookup. */
@@ -172,8 +155,12 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 	down_read(&g_dir_sem);
 	g = dir_guard_of(dir);
 	if (unlikely(g == NULL)) {
+		const struct inode_operations *cur_iop = READ_ONCE(dir->i_op);
 		const struct inode_operations *fallback =
-			dir_iop_original(READ_ONCE(dir->i_op));
+			dir_iop_is_ours(cur_iop) ?
+				READ_ONCE(g_dir_iop_orig[cur_iop -
+							 &g_dir_iop[0]]) :
+				NULL;
 
 		up_read(&g_dir_sem);
 		if (fallback != NULL && fallback->lookup != NULL)
@@ -348,9 +335,16 @@ static bool dir_names_fill(struct dir_names *s)
 
 			if (cur == 0)
 				break;
-			if (dir_ent_is(s, cur - 1, name, st->len, st->hash)) {
-				e = cur;
-				break;
+			{
+				const struct dir_ent *de = &s->ent[cur - 1];
+
+				if (de->hash == st->hash &&
+				    de->len == st->len &&
+				    memcmp(s->arena + de->name_off, name,
+					   st->len) == 0) {
+					e = cur;
+					break;
+				}
 			}
 			pos = (pos + 1u) & name_mask;
 		}

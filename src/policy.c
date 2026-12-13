@@ -63,14 +63,6 @@ void policy_publish(struct policy *np)
 	policy_release(old);
 }
 
-static __always_inline const u64 *mask_pool_for(const struct policy *p,
-						u16 mask_id)
-{
-	if (likely(p->nmask_words == 1))
-		return &p->mask_pool[mask_id];
-	return &p->mask_pool[(size_t)mask_id * p->nmask_words];
-}
-
 static u32 mask_bit(const u64 *m, u32 cid)
 {
 	const u32 w = (cid == POLICY_ID_NONE) ? 0 : (cid >> 6);
@@ -96,8 +88,13 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 
 	sl = &p->tgt[(size_t)unit * POLICY_WAY + sub];
 	if (p->nprobe == 1) {
+		const u64 *m = likely(p->nmask_words == 1) ?
+				       &p->mask_pool[sl->mask_id] :
+				       &p->mask_pool[(size_t)sl->mask_id *
+						     p->nmask_words];
+
 		eq = (sl->target == t);
-		bit = mask_bit(mask_pool_for(p, sl->mask_id), cid);
+		bit = mask_bit(m, cid);
 		hit = eq & bit & (cid != POLICY_ID_NONE);
 		wild = eq & ((u32)sl->flags >> 15);
 	} else if (likely(p->nmask_words == 1)) {
@@ -128,11 +125,6 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 				 hit | wild);
 }
 
-static noinline void tosya_close_pending(void)
-{
-	tosya_tag_close();
-}
-
 static noinline void tosya_warn_untagged(void)
 {
 	static bool warned;
@@ -149,7 +141,7 @@ static noinline void tosya_warn_untagged(void)
 void noinline policy_tagless_note(void)
 {
 	if (tosya_tag_pending())
-		tosya_close_pending();
+		tosya_tag_close();
 	else
 		tosya_warn_untagged();
 }

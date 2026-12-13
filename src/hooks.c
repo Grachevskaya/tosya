@@ -311,8 +311,6 @@ int hooks_install(void)
 		return 0;
 	}
 
-	tosya_status_set_hooks_expected(0, 0);
-
 	if (g_hooks[HOOK_FIND_USER].patched > 0) {
 		tosya_status_set_uid_tier("callsite find_user");
 	} else {

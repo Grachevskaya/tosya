@@ -28,15 +28,7 @@ void tosya_status_get(struct kaux_status *out)
 	out->size = sizeof(*out);
 	out->version = KAUX_FAMILY_VERSION;
 }
-void tosya_status_set_hooks(unsigned int native, unsigned int compat)
-{
-	g_status.native = native;
-	g_status.compat = compat;
-	if (native == g_status.native_expected)
-		g_status.flags |= KAUX_F_NATIVE;
-	if (compat == g_status.compat_expected)
-		g_status.flags |= KAUX_F_COMPAT;
-}
+
 static void set_name(char *dst, size_t len, const char *src)
 {
 	if (src && *src) {
@@ -102,27 +94,4 @@ void tosya_status_inc_names_updates(void)
 void tosya_status_note(int error)
 {
 	g_status.last_error = error;
-}
-void tosya_status_add_flags(unsigned int flags)
-{
-	g_status.flags |= flags;
-}
-
-void tosya_status_set_hooks_expected(unsigned int native, unsigned int compat)
-{
-	g_status.native_expected = native;
-	g_status.compat_expected = compat;
-}
-
-void tosya_status_add_hooks(unsigned int native, unsigned int compat)
-{
-	g_status.native += native;
-	g_status.compat += compat;
-	tosya_status_set_hooks(g_status.native, g_status.compat);
-}
-
-void tosya_status_add_hooks_expected(unsigned int native, unsigned int compat)
-{
-	g_status.native_expected += native;
-	g_status.compat_expected += compat;
 }

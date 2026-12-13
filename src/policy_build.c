@@ -49,11 +49,6 @@ static int pair_compare(const void *left, const void *right)
 	return (a->caller > b->caller) - (a->caller < b->caller);
 }
 
-static void sort_pairs(struct apply_pair *a, u32 n)
-{
-	sort(a, n, sizeof(*a), pair_compare, NULL);
-}
-
 static int build_hiders(struct apply_pair *p, u32 n, u32 *hid, u32 *seen)
 {
 	u32 i, nh = 0;
@@ -97,11 +92,6 @@ static int layout_cids(struct layout *l, const u32 *hid, u32 nh)
 		l->cid[app - POLICY_APP_ID_MIN] = (u16)i;
 	}
 	return 0;
-}
-
-static u32 probe_for(u32 maxdist)
-{
-	return maxdist ? (maxdist < 2 ? 2 : POLICY_PROBE_MAX) : 1;
 }
 
 static bool trial_fit(const struct apply_pair *p, u32 n, u8 *used, u32 nlines,
@@ -296,7 +286,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	l->nmasks = npool;
 	l->nlines = nlines;
 	l->ntargets = nt;
-	l->probe = probe_for(maxdist);
+	l->probe = maxdist ? (maxdist < 2 ? 2 : POLICY_PROBE_MAX) : 1;
 	return 0;
 
 fail:
@@ -357,7 +347,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		goto out;
 	}
 
-	sort_pairs(tmp, n);
+	sort(tmp, n, sizeof(*tmp), pair_compare, NULL);
 
 	nh = build_hiders(tmp, n, hid, seen);
 	if (nh < 0) {

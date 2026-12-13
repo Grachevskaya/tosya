@@ -225,13 +225,6 @@ static u32 shadow_snapshot(struct tosya_shadow_key *keys, u32 max)
 	return n;
 }
 
-static bool shadow_armed(struct inode *inode)
-{
-	const struct file_operations *op = READ_ONCE(inode->i_fop);
-
-	return op != NULL && op->open == tosya_shadow_open;
-}
-
 /*
  * Check the inode cache for @key without instantiating from disk.
  * Normally called with g_shadow_lock dropped so iput() -> evict() ->
@@ -249,12 +242,14 @@ static void __nocfi shadow_sweep_one(const struct tosya_shadow_key *key,
 		return;
 	inode = ilookup(sb, key->ino);
 	if (inode != NULL) {
-		if (!shadow_apply(inode, locked) && !shadow_armed(inode)) {
+		if (!shadow_apply(inode, locked)) {
 			cur = READ_ONCE(inode->i_fop);
-			pr_info_once(
-				"tosya: sweep could not arm ino %llu: mode %o, fop %s\n",
-				(unsigned long long)key->ino, inode->i_mode,
-				cur == NULL ? "none" : "set");
+			if (cur == NULL || cur->open != tosya_shadow_open)
+				pr_info_once(
+					"tosya: sweep could not arm ino %llu: mode %o, fop %s\n",
+					(unsigned long long)key->ino,
+					inode->i_mode,
+					cur == NULL ? "none" : "set");
 		}
 		iput(inode);
 	}

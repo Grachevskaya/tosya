@@ -8,13 +8,6 @@
 #include <linux/types.h>
 #include <linux/uidgid.h>
 
-// The bytes a token in memory is made of: everything a package name may hold, and nothing else.
-static inline bool tosya_name_char(u8 c)
-{
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-	       (c >= '0' && c <= '9') || c == '_' || c == '.';
-}
-
 /*
  * Android package name validation (FrameworkParsingPackageUtils.validateName):
  * each '.'-delimited segment starts with a letter; digits and '_' follow.
@@ -197,11 +190,6 @@ static __always_inline u32 policy_query(uid_t target)
 	return cid;
 }
 
-void tosya_status_add_flags(unsigned int flags);
-void tosya_status_set_hooks_expected(unsigned int native, unsigned int compat);
-void tosya_status_add_hooks(unsigned int native, unsigned int compat);
-void tosya_status_add_hooks_expected(unsigned int native, unsigned int compat);
-
 // The first bytes of a symbol about to be copied, when the debug key is on.
 void tosya_debug_dump(const char *name, unsigned long addr, unsigned long size);
 
@@ -235,7 +223,6 @@ void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid);
  */
 struct kaux_status;
 void tosya_status_get(struct kaux_status *out);
-void tosya_status_set_hooks(unsigned int native, unsigned int compat);
 void tosya_status_set_uid_tier(const char *name);
 void tosya_status_set_setuid_tier(const char *name);
 void tosya_status_set_apks(unsigned int inodes, unsigned int expected,

@@ -97,12 +97,6 @@ struct callsite_hit {
 };
 
 static struct tosya_inline_region g_island;
-static bool g_callsite_active;
-
-bool tosya_callsite_active(void)
-{
-	return g_callsite_active;
-}
 
 int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 {
@@ -282,7 +276,6 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		pr_info("tosya: callsite near island at %px, %zu bytes RO/X\n",
 			g_island.addr, g_island.size);
 	}
-	g_callsite_active = true;
 
 	for (i = 0; i < nhits; i++)
 		hooks[hits[i].hook_idx].patched++;

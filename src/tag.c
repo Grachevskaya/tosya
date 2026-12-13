@@ -210,40 +210,23 @@ static noinline void tosya_tag_group(u32 tag)
 	rcu_read_unlock();
 }
 
-static noinline void tosya_tag_verify(u32 tag)
+noinline void tosya_tag_name(u32 app)
 {
+	const u32 tag = app + 1u;
+
 	if (!tosya_tag_pending())
 		return;
 	tosya_tag_group(tag);
 	if (tosya_ti_tag(current) != tag)
 		return; // A concurrent close or another naming won this thread.
 	pr_info("tosya: iso uid %u belongs to app %u, from the apk it opened\n",
-		(u32)__kuid_val(current_fsuid()),
-		(u32)tag - 1u + TOSYA_APP_MIN);
+		(u32)__kuid_val(current_fsuid()), app + TOSYA_APP_MIN);
 }
 
-/*
- * The name a waiting isolated child gets from the base.apk it opens. The write
- * is the one the syscall path used; nothing here is reachable by user code,
- * because only a task the framework is still setting up is pending.
- */
-void tosya_tag_name(u32 app)
+/* Clear TOSYA_TAG_PENDING across the thread group without touching any set tag. */
+noinline void tosya_tag_close(void)
 {
-	tosya_tag_verify(app + 1u);
-}
-
-/*
- * The window is over and no apk named this one: it is an app without rules and
- * it answers as one. Saying so once is enough -- this is a normal outcome, not
- * a failure.
- *
- * Take the mark off, and only the mark: the tag field is not touched. A name set
- * while this was in flight is the answer this close was racing, and taking it away
- * would leave the process answering as one with no rules at all -- which is the exact
- * failure this path exists to be the end of.
- */
-static noinline void tosya_tag_unmark(void)
-{
+	static unsigned int logged;
 	struct task_struct *t;
 
 	rcu_read_lock();
@@ -258,13 +241,6 @@ static noinline void tosya_tag_unmark(void)
 		} while (cmpxchg(p, old, old & ~TOSYA_TAG_PENDING) != old);
 	}
 	rcu_read_unlock();
-}
-
-noinline void tosya_tag_close(void)
-{
-	static unsigned int logged;
-
-	tosya_tag_unmark();
 	if (logged < 4 && TOSYA_DEBUG_ON()) {
 		logged++;
 		pr_info("tosya: iso uid %u reached its own code, no rule names it\n",
