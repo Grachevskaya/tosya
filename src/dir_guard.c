@@ -29,6 +29,7 @@ const struct inode_operations *g_dir_iop_orig[TOSYA_DIR_MAX];
 struct super_block *g_dir_iop_sb[TOSYA_DIR_MAX];
 u32 g_dir_fs;
 struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
+static struct inode *g_dir_guard_inode[TOSYA_DIR_MAX];
 u32 g_dir_guards;
 // Module ref taken on first guard because inode_operations has no owner field.
 bool g_dir_pinned;
@@ -131,10 +132,8 @@ static struct dir_guard *dir_guard_of(struct inode *dir)
 		return NULL;
 	n = smp_load_acquire(&g_dir_guards);
 	for (i = 0; i < n; i++) {
-		struct dir_guard *g = READ_ONCE(g_dir_guard[i]);
-
-		if (g != NULL && g->inode == dir)
-			return g;
+		if (READ_ONCE(g_dir_guard_inode[i]) == dir)
+			return READ_ONCE(g_dir_guard[i]);
 	}
 	return NULL;
 }
@@ -261,6 +260,7 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	 * is complete before a lookup can find it.
 	 */
 	WRITE_ONCE(g_dir_guard[n], g);
+	WRITE_ONCE(g_dir_guard_inode[n], g->inode);
 	smp_store_release(&g_dir_guards, n + 1u);
 	WRITE_ONCE(inode->i_op, iop);
 	return 0;
@@ -547,6 +547,7 @@ void dir_guard_remove_all(void)
 		dir_index_free(rcu_dereference_protected(g->idx, 1));
 		kfree(g);
 		g_dir_guard[i] = NULL;
+		g_dir_guard_inode[i] = NULL;
 	}
 	dir_stage_reset();
 	kvfree(g_uid_pairs);

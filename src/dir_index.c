@@ -37,60 +37,6 @@ static const u64 dir_ph_a2[DIR_PH_SEEDS] = {
 	0x9e3779b185ebca87ull, 0xbf58476d1ce4e5b9ull,
 };
 
-/* The first level: one multiply-shift, read from the index so a seed can change it. */
-static inline u32 dir_index_bucket(const struct dir_index *ix,
-				   const struct dir_key *key)
-{
-	return (u32)((key->w0 * ix->ph_a1) >> ix->shift1);
-}
-
-/* The second level: the bucket's displacement folded in, one multiply-shift. */
-static inline u32 dir_index_pos(const struct dir_index *ix,
-				const struct dir_key *key, u32 disp)
-{
-	const u64 spread = (u64)disp | ((u64)disp << 32);
-	const u64 x = key->w0 ^ key->w1 ^ (key->w1 >> 29) ^ spread;
-
-	return (u32)((x * ix->ph_a2) >> ix->shift2);
-}
-
-/* Branchless single-slot lookup; empty slots have ent == 0 -> DIR_HIT_NONE. */
-static inline u32 dir_index_lookup(const struct dir_index *ix,
-				   const struct dir_key *key)
-{
-	const u32 b = dir_index_bucket(ix, key);
-	const u32 pos = dir_index_pos(ix, key, ix->disp[b]);
-	const struct dir_slot *slot = &ix->slot[pos];
-	const u64 diff = (slot->key.w0 ^ key->w0) | (slot->key.w1 ^ key->w1);
-	const u32 same = (u32)(diff == 0u);
-
-	return (slot->ent - 1u) | (0u - (same ^ 1u));
-}
-
-/* Return hidden entry index for (@app, name), or DIR_HIT_NONE. */
-u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash, u32 len,
-		     u64 head8, u64 tail8)
-{
-	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
-	struct dir_key name, key;
-	u32 hit;
-
-	if (!dir_index_caller(ix, own_app))
-		return DIR_HIT_NONE;
-	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
-	key = dir_pair_key(&name, own_app);
-	hit = dir_index_lookup(ix, &key);
-
-	if (ix->has_wild != 0u && own_app != TOSYA_APP_SPAN) {
-		const struct dir_key wild = dir_pair_key(&name, TOSYA_APP_SPAN);
-		const u32 w = dir_index_lookup(ix, &wild);
-		const u32 use = 0u - (u32)(w != DIR_HIT_NONE);
-
-		hit = (hit & ~use) | (w & use);
-	}
-	return hit;
-}
-
 // Sentinel meaning direct map could not decide; fall back to perfect table.
 #define DIR_MASK_SLOT_MISS 0xfffffffeu
 

@@ -117,8 +117,11 @@ u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
 
 struct inode;
+struct file;
 u32 tosya_encode_dev(dev_t s_dev);
 
+extern u32 g_shadow_n;
+int tosya_shadow_open(struct inode *inode, struct file *file);
 bool tosya_apk_shadow_apply(struct inode *inode);
 void tosya_apk_shadow_reclaim(struct inode *inode);
 void tosya_apk_shadow_sweep(void);
@@ -175,8 +178,14 @@ static __always_inline u32 policy_query(uid_t target)
 		policy_tagless_note();
 		return 0;
 	}
-	if ((u32)target % 100000u == app)
+	if (unlikely((u32)target < POLICY_APP_ID_MIN))
 		return 0;
+	if (likely((u32)target < 100000u)) {
+		if ((u32)target == app + POLICY_APP_ID_MIN)
+			return 0;
+	} else if ((u32)target % 100000u == app + POLICY_APP_ID_MIN) {
+		return 0;
+	}
 	rcu_read_lock();
 	// struct policy_hot is the first member of the snapshot, so this is the same object.
 	hot = (struct policy_hot *)rcu_dereference(g_pol);
@@ -214,7 +223,6 @@ static __always_inline u64 tosya_select(u64 when_true, u64 when_false,
 void tosya_apk_remove(void); // put every inode back (module exit)
 void tosya_tag_adopt(u32 old_uid, u32 new_uid);
 void tosya_tag_prime(void);
-bool tosya_tag_isset(void);
 void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid);
 
 /*

@@ -98,18 +98,79 @@ struct callsite_hit {
 
 static struct tosya_inline_region g_island;
 
+struct callsite_scan_state {
+	struct callsite_hit *hits;
+	size_t nhits;
+	size_t cap;
+	u32 *chunk;
+	bool need_veneer[TOSYA_CALLSITE_MAX_HOOKS];
+	bool any_veneer;
+};
+
+static int scan_range(unsigned long start, unsigned long end,
+		      const struct tosya_callsite_hook *hooks, size_t count,
+		      u32 hook_mask, struct callsite_scan_state *st)
+{
+	unsigned long pc;
+	size_t i, k;
+
+	for (pc = start; pc < end; pc += PAGE_SIZE) {
+		const size_t bytes = min_t(size_t, PAGE_SIZE, end - pc);
+		const size_t words = bytes / sizeof(u32);
+
+		if (!tosya_read((const void *)pc, st->chunk, bytes))
+			continue;
+		for (i = 0; i < words; i++) {
+			const u32 insn = st->chunk[i];
+			const unsigned long site = pc + i * sizeof(u32);
+			unsigned long dst;
+
+			if (!arm64_is_bl(insn))
+				continue;
+			dst = arm64_bl_target(site, insn);
+			for (k = 0; k < count; k++) {
+				if (!(hook_mask & (1u << k)) ||
+				    dst != hooks[k].orig)
+					continue;
+				if (st->nhits >= TOSYA_CALLSITE_MAX_SITES)
+					return -E2BIG;
+				if (st->nhits == st->cap) {
+					const size_t next =
+						st->cap ? st->cap * 2 : 128;
+					struct callsite_hit *grown = krealloc(
+						st->hits,
+						next * sizeof(*st->hits),
+						GFP_KERNEL);
+
+					if (!grown)
+						return -ENOMEM;
+					st->hits = grown;
+					st->cap = next;
+				}
+				st->hits[st->nhits].site = site;
+				st->hits[st->nhits].orig_insn = insn;
+				st->hits[st->nhits].hook_idx = (u32)k;
+				st->nhits++;
+				if (arm64_branch(ARM64_BL, site,
+						 hooks[k].hook) == 0) {
+					st->need_veneer[k] = true;
+					st->any_veneer = true;
+				}
+				break;
+			}
+		}
+	}
+	return 0;
+}
+
 int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 {
 	unsigned long text_start = 0, text_end = 0;
 	unsigned long veneer_va[TOSYA_CALLSITE_MAX_HOOKS] = { 0 };
-	bool need_veneer[TOSYA_CALLSITE_MAX_HOOKS] = { false };
-	bool any_veneer = false;
-	struct callsite_hit *hits = NULL;
+	struct callsite_scan_state st = { 0 };
 	struct tosya_insn_patch *patches = NULL;
-	u32 *chunk = NULL;
-	size_t nhits = 0, cap = 0, i, k;
-	size_t active_hooks = 0;
-	unsigned long pc;
+	u32 global_mask = 0;
+	size_t i, k, active_hooks = 0;
 	int rc = 0;
 
 	if (!hooks || !count || count > TOSYA_CALLSITE_MAX_HOOKS)
@@ -128,72 +189,57 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 				hooks[k].name);
 			continue;
 		}
+		if (!hooks[k].callers)
+			global_mask |= 1u << k;
 		active_hooks++;
 	}
 	if (active_hooks == 0)
 		return 0;
 
-	chunk = kmalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!chunk)
+	st.chunk = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!st.chunk)
 		return -ENOMEM;
 
-	for (pc = text_start; pc < text_end; pc += PAGE_SIZE) {
-		const size_t bytes = min_t(size_t, PAGE_SIZE, text_end - pc);
-		const size_t words = bytes / sizeof(u32);
+	/* Scan caller-scoped hooks only inside their allowlisted caller bodies. */
+	for (k = 0; k < count; k++) {
+		const char *const *c;
 
-		if (!tosya_read((const void *)pc, chunk, bytes))
+		if (!hooks[k].orig || !hooks[k].callers)
 			continue;
-		for (i = 0; i < words; i++) {
-			const u32 insn = chunk[i];
-			const unsigned long site = pc + i * sizeof(u32);
-			unsigned long dst;
+		for (c = hooks[k].callers; *c; c++) {
+			unsigned long addr = 0, size = 0;
 
-			if (!arm64_is_bl(insn))
+			if (!tosya_symbol_range(*c, &addr, &size)) {
+				pr_warn("tosya: callsite %s: caller %s not found\n",
+					hooks[k].name, *c);
 				continue;
-			dst = arm64_bl_target(site, insn);
-			for (k = 0; k < count; k++) {
-				if (!hooks[k].orig || dst != hooks[k].orig)
-					continue;
-				if (nhits >= TOSYA_CALLSITE_MAX_SITES) {
-					rc = -E2BIG;
-					goto out;
-				}
-				if (nhits == cap) {
-					const size_t next = cap ? cap * 2 : 128;
-					struct callsite_hit *grown = krealloc(
-						hits, next * sizeof(*hits),
-						GFP_KERNEL);
-
-					if (!grown) {
-						rc = -ENOMEM;
-						goto out;
-					}
-					hits = grown;
-					cap = next;
-				}
-				hits[nhits].site = site;
-				hits[nhits].orig_insn = insn;
-				hits[nhits].hook_idx = (u32)k;
-				nhits++;
-				if (arm64_branch(ARM64_BL, site,
-						 hooks[k].hook) == 0) {
-					need_veneer[k] = true;
-					any_veneer = true;
-				}
-				break;
 			}
+			if (size > 16384UL)
+				size = 16384UL;
+			size &= ~3UL;
+			rc = scan_range(addr, addr + size, hooks, count,
+					1u << k, &st);
+			if (rc)
+				goto out;
 		}
 	}
 
-	kfree(chunk);
-	chunk = NULL;
+	if (global_mask) {
+		rc = scan_range(text_start, text_end, hooks, count, global_mask,
+				&st);
+		if (rc)
+			goto out;
+	}
 
-	if (nhits == 0) {
+	kfree(st.chunk);
+	st.chunk = NULL;
+
+	if (st.nhits == 0) {
 		rc = 0;
 		goto out;
 	}
 
-	if (any_veneer) {
+	if (st.any_veneer) {
 		const unsigned long mid =
 			(text_start + ((text_end - text_start) >> 1)) & ~3UL;
 		size_t slot = 0;
@@ -207,7 +253,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		for (k = 0; k < count; k++) {
 			u8 *dst;
 
-			if (!need_veneer[k])
+			if (!st.need_veneer[k])
 				continue;
 			if ((slot + 1) * TOSYA_CALLSITE_VENEER_SIZE >
 			    g_island.size) {
@@ -231,15 +277,15 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		}
 	}
 
-	patches = kmalloc_array(nhits, sizeof(*patches), GFP_KERNEL);
+	patches = kmalloc_array(st.nhits, sizeof(*patches), GFP_KERNEL);
 	if (!patches) {
 		rc = -ENOMEM;
 		goto err_island;
 	}
 
-	for (i = 0; i < nhits; i++) {
-		const u32 k_idx = hits[i].hook_idx;
-		const unsigned long site = hits[i].site;
+	for (i = 0; i < st.nhits; i++) {
+		const u32 k_idx = st.hits[i].hook_idx;
+		const unsigned long site = st.hits[i].site;
 		u32 repl = arm64_branch(ARM64_BL, site, hooks[k_idx].hook);
 
 		if (!repl && veneer_va[k_idx])
@@ -251,7 +297,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 			goto err_island;
 		}
 		patches[i].addr = (void *)site;
-		patches[i].expected = hits[i].orig_insn;
+		patches[i].expected = st.hits[i].orig_insn;
 		patches[i].replacement = repl;
 	}
 
@@ -264,7 +310,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		goto err_island;
 	}
 
-	rc = tosya_patch_insns(patches, nhits);
+	rc = tosya_patch_insns(patches, st.nhits);
 	if (rc) {
 		module_put(THIS_MODULE);
 		pr_err("tosya: callsite batch patch failed (%d)\n", rc);
@@ -277,8 +323,8 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 			g_island.addr, g_island.size);
 	}
 
-	for (i = 0; i < nhits; i++)
-		hooks[hits[i].hook_idx].patched++;
+	for (i = 0; i < st.nhits; i++)
+		hooks[st.hits[i].hook_idx].patched++;
 
 	rc = 0;
 	for (k = 0; k < count; k++) {
@@ -287,7 +333,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		if (hooks[k].patched > 0) {
 			pr_info("tosya: callsite %s: %u BL site(s) patched (%s)\n",
 				hooks[k].name, hooks[k].patched,
-				need_veneer[k] ? "island" : "direct");
+				st.need_veneer[k] ? "island" : "direct");
 			rc++;
 		} else {
 			pr_warn("tosya: callsite %s: no BL call sites found\n",
@@ -297,8 +343,8 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 
 out:
 	kfree(patches);
-	kfree(hits);
-	kfree(chunk);
+	kfree(st.hits);
+	kfree(st.chunk);
 	return rc;
 
 err_island:

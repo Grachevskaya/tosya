@@ -23,23 +23,23 @@ WANTED = (
     ("lookup_calls", "static struct dentry *tosya_lookup(struct inode *dir", 1),
     ("hash_calls", "u64 h = 0xcbf29ce484222325ull;", 1),
     ("hash_iters", "while (len--)", 1),
-    ("hidden_calls", "static u32 dir_index_hidden(", 1),
+    ("hidden_calls", "static inline u32 dir_index_hidden(", 1),
     ("wild_branch", "if (ix->has_wild != 0u &&", 1),
     ("slot_reads", "const struct dir_slot *slot = &ix->slot[pos];", 1),
     ("key_compares", "const u32 same = (u32)(diff == 0u);", 1),
     ("hit_selects", "return (slot->ent - 1u) | (0u - (same ^ 1u));", 1),
-    ("guard_visits", "if (g != NULL && g->inode == dir)", 1),
+    ("guard_visits", "if (READ_ONCE(g_dir_guard_inode[i]) == dir)", 1),
     ("walk_last_calls",
      "bool tosya_dir_walk_last(struct dentry *parent,", 1),
-    ("mask_find_calls", "static u32 dir_index_mask(const struct dir_index *ix,",
+    ("mask_find_calls", "u32 dir_index_mask(const struct dir_index *ix,",
      1),
-    ("index_build_calls", "static struct dir_index *dir_index_build(", 1),
+    ("index_build_calls", "struct dir_index *dir_index_build(", 1),
     ("index_publish_calls", "ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);", 1),
     # Appended, so the columns above keep their positions: the pointer compare that
     # replaces the guard scan, the caller bit that replaces the key, and the cold
     # path's direct map -- its one load, the answers it gives, the ones it leaves to
     # the perfect table.
-    ("iop_check", "if (dir == NULL || READ_ONCE(dir->i_op) != &g_dir_iop)", 1),
+    ("iop_check", "if (dir == NULL || !dir_iop_is_ours(READ_ONCE(dir->i_op)))", 1),
     ("caller_gate", "if (!dir_index_caller(ix, own_app))", 1),
     ("mask_pos_loads",
      "const u32 v = ix->mask_slot[hash & ix->mask_pos_mask];", 1),

@@ -109,13 +109,6 @@ void tosya_tag_prime(void)
 	pr_info("tosya: %u task(s) primed from the running system\n", primed);
 }
 
-bool tosya_tag_isset(void)
-{
-	const unsigned long flags = READ_ONCE(task_thread_info(current)->flags);
-
-	return ((flags >> TOSYA_TAG_SHIFT) & TOSYA_TAG_MASK) != 0;
-}
-
 void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid)
 {
 	(void)before_sid;

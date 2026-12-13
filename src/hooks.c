@@ -25,6 +25,9 @@
 #include "callsite.h"
 #include "kaux.h"
 
+extern struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
+extern u32 g_dir_fs;
+
 enum {
 	HOOK_FIND_USER = 0,
 	HOOK_COMMIT_CREDS,
@@ -40,6 +43,11 @@ static struct dentry *tosya_lookup_fast_hook(void *nd, void *a1, void *a2);
 static void tosya_unlock_inode_hook(struct inode *inode);
 static void tosya_evict_hook(struct inode *inode);
 
+static const char *const g_commit_creds_callers[] = {
+	"__sys_setuid", "__sys_setreuid", "__sys_setresuid", "__sys_setfsuid",
+	NULL,
+};
+
 static struct tosya_callsite_hook g_hooks[HOOK_COUNT] = {
 	[HOOK_FIND_USER] = {
 		.name = "find_user",
@@ -47,6 +55,7 @@ static struct tosya_callsite_hook g_hooks[HOOK_COUNT] = {
 	},
 	[HOOK_COMMIT_CREDS] = {
 		.name = "commit_creds",
+		.callers = g_commit_creds_callers,
 		.hook = (unsigned long)tosya_commit_creds_hook,
 	},
 	[HOOK_LOOKUP_FAST] = {
@@ -63,48 +72,19 @@ static struct tosya_callsite_hook g_hooks[HOOK_COUNT] = {
 	},
 };
 
-/*
- * Native call-through wrappers. Original function bodies are untouched;
- * __nocfi avoids cross-unit CFI mismatches on raw kallsyms addresses.
- */
 typedef struct user_struct *(*find_user_fn)(kuid_t);
 typedef int (*commit_creds_fn)(struct cred *);
 typedef struct dentry *(*lookup_fast_fn)(void *, void *, void *);
 typedef void (*inode_fn)(struct inode *);
 
-static noinline struct user_struct *__nocfi orig_find_user(kuid_t uid)
-{
-	return ((find_user_fn)g_hooks[HOOK_FIND_USER].orig)(uid);
-}
-
-static noinline int __nocfi orig_commit_creds(struct cred *new)
-{
-	return ((commit_creds_fn)g_hooks[HOOK_COMMIT_CREDS].orig)(new);
-}
-
-static noinline struct dentry *__nocfi orig_lookup_fast(void *nd, void *a1,
-							void *a2)
-{
-	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
-}
-
-static noinline void __nocfi orig_unlock_new_inode(struct inode *inode)
-{
-	((inode_fn)g_hooks[HOOK_UNLOCK_NEW_INODE].orig)(inode);
-}
-
-static noinline void __nocfi orig_evict(struct inode *inode)
-{
-	((inode_fn)g_hooks[HOOK_EVICT].orig)(inode);
-}
-
-__attribute__((hot)) static noinline struct user_struct *
+__attribute__((hot)) static noinline struct user_struct *__nocfi
 tosya_find_user_hook(kuid_t uid)
 {
 	const u32 replacement = policy_query((u32)__kuid_val(uid));
 	const u32 query =
 		(u32)tosya_select(replacement, __kuid_val(uid), replacement);
-	struct user_struct *real = orig_find_user(KUIDT_INIT(query));
+	struct user_struct *real =
+		((find_user_fn)g_hooks[HOOK_FIND_USER].orig)(KUIDT_INIT(query));
 	struct user_struct *drop =
 		(struct user_struct *)(unsigned long)tosya_select(
 			(unsigned long)real, 0, replacement);
@@ -116,20 +96,21 @@ tosya_find_user_hook(kuid_t uid)
 	return real;
 }
 
-__attribute__((hot)) static noinline int
+__attribute__((hot)) static noinline int __nocfi
 tosya_commit_creds_hook(struct cred *new)
 {
 	u32 before, after;
 	bool interesting;
 	int ret;
 
-	if (tosya_tag_isset())
-		return orig_commit_creds(new);
+	if (likely(tosya_tag_app() != 0))
+		return ((commit_creds_fn)g_hooks[HOOK_COMMIT_CREDS].orig)(new);
 	before = (u32)__kuid_val(current_fsuid());
 	after = (u32)__kuid_val(new->fsuid);
 	interesting = before == 0 || (before % 100000u) >= TOSYA_APP_MIN;
-	ret = orig_commit_creds(new);
-	if (ret == 0 && interesting && (after % 100000u) >= TOSYA_APP_MIN) {
+	ret = ((commit_creds_fn)g_hooks[HOOK_COMMIT_CREDS].orig)(new);
+	if (ret == 0 && interesting && after >= TOSYA_APP_MIN &&
+	    (after % 100000u) >= TOSYA_APP_MIN) {
 		tosya_tag_adopt(before, after);
 		tosya_tag_note(0, 0, before, after);
 	}
@@ -264,33 +245,47 @@ confirmed:
 
 static u32 g_nd_last_off;
 
-static noinline struct dentry *tosya_lookup_fast_hook(void *nd, void *a1,
-						      void *a2)
+static noinline void tosya_lookup_fast_guarded(void *nd, struct dentry *parent)
 {
 	struct qstr *last = (struct qstr *)((u8 *)nd + g_nd_last_off);
-	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
-	struct qstr asked = *last;
-	const u8 *mask_bytes;
-	u32 mask_hash;
+	const u8 *mask_bytes = last->name;
+	u32 mask_hash = last->hash;
 	bool hit;
 
-	hit = tosya_dir_walk_last(parent, &asked, &mask_bytes, &mask_hash);
+	hit = tosya_dir_walk_last(parent, last, &mask_bytes, &mask_hash);
 	last->name = hit ? mask_bytes : last->name;
 	last->hash = hit ? mask_hash : last->hash;
-	return orig_lookup_fast(nd, a1, a2);
 }
 
-__attribute__((hot)) static noinline void
+__attribute__((hot)) static noinline struct dentry *__nocfi
+tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
+{
+	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
+	struct inode *dir = d_backing_inode(parent);
+	const struct inode_operations *iop = dir ? READ_ONCE(dir->i_op) : NULL;
+
+	if (unlikely(iop >= &g_dir_iop[0] &&
+		     iop < &g_dir_iop[READ_ONCE(g_dir_fs)]))
+		tosya_lookup_fast_guarded(nd, parent);
+	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
+}
+
+__attribute__((hot)) static noinline void __nocfi
 tosya_unlock_inode_hook(struct inode *inode)
 {
-	orig_unlock_new_inode(inode);
-	tosya_apk_shadow_apply(inode);
+	((inode_fn)g_hooks[HOOK_UNLOCK_NEW_INODE].orig)(inode);
+	if (unlikely(S_ISREG(inode->i_mode) && READ_ONCE(g_shadow_n) != 0))
+		tosya_apk_shadow_apply(inode);
 }
 
-static noinline void tosya_evict_hook(struct inode *inode)
+__attribute__((hot)) static noinline void __nocfi
+tosya_evict_hook(struct inode *inode)
 {
-	tosya_apk_shadow_reclaim(inode);
-	orig_evict(inode);
+	const struct file_operations *op = READ_ONCE(inode->i_fop);
+
+	if (unlikely(op != NULL && op->open == tosya_shadow_open))
+		tosya_apk_shadow_reclaim(inode);
+	((inode_fn)g_hooks[HOOK_EVICT].orig)(inode);
 }
 
 int hooks_install(void)

@@ -43,6 +43,8 @@ size_t tosya_callsite_scan(const u32 *buf, unsigned long text_va, size_t words,
 #ifdef __KERNEL__
 struct tosya_callsite_hook {
 	const char *name;
+	const char *const
+		*callers; /* optional NULL-terminated caller allowlist */
 	unsigned long hook;
 	unsigned long orig;
 	unsigned int patched;

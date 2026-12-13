@@ -37,7 +37,7 @@ struct tosya_shadow *g_shadow[TOSYA_APK_MAX]; // installed, in use
 u32 g_shadow_n;
 DEFINE_MUTEX(g_shadow_lock);
 
-static int tosya_shadow_open(struct inode *inode, struct file *file)
+int tosya_shadow_open(struct inode *inode, struct file *file)
 {
 	const struct file_operations *op = READ_ONCE(inode->i_fop);
 	struct tosya_shadow *s;
