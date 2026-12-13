@@ -115,13 +115,12 @@ static int dir_mask_tab_grow(void)
 // The stored mask for this name, made once per (token, name) and kept for the module's life.
 /* The same pool, asked with the token a set carries: a new token makes a new mask. */
 int dir_mask_pool_get(const struct dir_names *set, u32 hash, u32 len,
-			     const u8 **out)
+		      const u8 **out)
 {
 	return dir_mask_pool_get_words(set->key_words, hash, len, out);
 }
 
-int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len,
-				   const u8 **out)
+int dir_mask_pool_get_words(const u32 key[4], u32 hash, u32 len, const u8 **out)
 {
 	const u64 key0 = ((u64)key[0] << 32) | key[1];
 	const u64 key1 = ((u64)key[2] << 32) | key[3];

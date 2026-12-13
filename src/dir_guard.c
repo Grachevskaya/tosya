@@ -23,44 +23,20 @@
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
 struct dir_names __rcu *g_dir_names;
 
-/*
- * The operations a protected inode answers with: its own filesystem's table with ->lookup replaced.
- *
- * One copy per filesystem, and the copies are one array, because a walk's first test has to stay one
- * comparison: an inode is ours when its table is inside this array. The array is what a per-filesystem
- * copy needs and what a single shared copy cannot do -- the parents are not all on one filesystem. On
- * this device /data/user/<u> is on the data filesystem and the cgroup trees are kernfs; giving a kernfs
- * directory the data filesystem's table would leave every other operation in it -- mkdir, rmdir,
- * setattr, permission -- pointing at functions that expect an ext4 inode, and a started process touches
- * exactly those when it is put into a cgroup.
- *
- * Each copy keeps the table it was made from, so the filesystem's own lookup is still the one that
- * answers, including for a record that is no longer in the table.
- */
+/* Per-filesystem i_op copies (contiguous array so dir_iop_is_ours() is one range check). */
 struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
 const struct inode_operations *g_dir_iop_orig[TOSYA_DIR_MAX];
 struct super_block *g_dir_iop_sb[TOSYA_DIR_MAX];
 u32 g_dir_fs;
 struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
 u32 g_dir_guards;
-/*
- * A module reference taken with the first record. i_op has no owner the VFS
- * could get a reference on, so without this a task that read ->lookup just
- * before unload could enter freed module text. Armed, the module refuses to
- * unload; the module already takes its own name off the module list, so this
- * changes no workflow.
- */
+// Module ref taken on first guard because inode_operations has no owner field.
 bool g_dir_pinned;
 
 DEFINE_MUTEX(g_dir_lock);
 DECLARE_RWSEM(g_dir_sem);
 
-/*
- * The (caller, target uid) pairs the policy stream carried. They are what "hidden from a caller" means,
- * so the directory half derives from them the names that are only about a uid: a cgroup lists a running
- * package as uid_<n>, and that name has to answer as absent for the callers that hide n. Deriving them
- * here keeps one source of truth -- a second half that had to publish them could drift from the policy.
- */
+// Policy (caller, target) pairs used to derive cgroup uid_<n> hidden names.
 u32 *g_uid_pairs;
 u32 g_uid_pairs_n;
 
@@ -69,12 +45,7 @@ u32 g_dir_stage_n, g_dir_stage_cap;
 u8 *g_dir_stage_names;
 u32 g_dir_stage_names_n, g_dir_stage_names_cap;
 
-/*
- * What the last names stream staged, and whether the set built from it is the one being answered:
- * the records the stream carried are kept after publication (the uid names are appended after them),
- * so a policy that changes afterwards can lay the same set out again with the names the new pairs
- * imply. dir_stage_reset() is the only thing that drops it.
- */
+// High-water marks of the last names stream so policy updates can re-append uid_<n> names.
 u32 g_dir_stage_stream_n;
 u32 g_dir_stage_stream_names_n;
 bool g_dir_stage_published;
@@ -93,15 +64,10 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags);
 
 /*
- * One fixed probe of the published set: the only table read the fast walk does.
- * Both paths run it the same number of times, with the same number of slot
- * reads and 128-bit key comparisons. It reports the hit, the entry's stored
- * mask bytes and the parent's hash(M); the hook turns those into two csel
- * choices, and the length is never touched.
- *
- * The mask pointer lives in the module-lifetime mask pool so nd->last remains
- * valid if lookup_slow() sleeps after this hook has returned; replaced sets
- * themselves are released via RCU.
+ * Fast-walk check called from lookup_fast(): looks up (parent, last) in the
+ * per-parent perfect table and returns stored mask bytes + hash(M) on hit.
+ * Returned mask bytes live in the module-lifetime pool so lookup_slow() can
+ * safely sleep with nd->last pointing to them.
  */
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash)
@@ -133,11 +99,7 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 	if (hit) {
 		*mask_bytes = ix->mask_ptr[idx];
 		*mask_hash = ix->mask_hash[idx];
-		/*
-		 * A pointer into the pool has now escaped into a nameidata, and the VFS may carry it through
-		 * lookup_slow() (d_alloc_parallel() copies it into a dentry, and sleeps waiting for one). This is
-		 * the one fact that decides whether the pool can be given back at teardown.
-		 */
+		// Record that a pool pointer escaped into a VFS walk (blocks pool free on teardown).
 		if (READ_ONCE(g_mask_handed) == 0u)
 			WRITE_ONCE(g_mask_handed, 1u);
 	}
@@ -145,13 +107,11 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 	return hit != 0u;
 }
 
-/* Whether this table is one of the copies this module installs: one range check on a contiguous array. */
 static inline bool dir_iop_is_ours(const struct inode_operations *iop)
 {
 	return iop >= &g_dir_iop[0] && iop < &g_dir_iop[g_dir_fs];
 }
 
-/* The filesystem table a copy was made from, for the answer a walk gets when its record is gone. */
 static inline const struct inode_operations *
 dir_iop_original(const struct inode_operations *iop)
 {
@@ -160,12 +120,7 @@ dir_iop_original(const struct inode_operations *iop)
 	return READ_ONCE(g_dir_iop_orig[iop - &g_dir_iop[0]]);
 }
 
-/*
- * The copy for this filesystem, made the first time a parent on it is registered. Two parents on one
- * filesystem share it, which is what keeps the walk's test a comparison against an address inside the
- * array rather than a per-inode scan; parents on different filesystems get different copies, which is
- * what keeps every operation but ->lookup the one their own filesystem wrote.
- */
+/* Return or allocate the per-superblock i_op copy with ->lookup = tosya_lookup. */
 static const struct inode_operations *
 dir_iop_for(struct super_block *sb, const struct inode_operations *orig)
 {
@@ -185,12 +140,6 @@ dir_iop_for(struct super_block *sb, const struct inode_operations *orig)
 	return &g_dir_iop[g_dir_fs - 1u];
 }
 
-/*
- * The record of one protected inode. One load and one compare come first: every inode
- * this module protects points at the module's one table, and no other inode does, so a
- * parent that was never registered leaves here -- the record scan below is only reached
- * by an inode that is one of ours, and a walk of any other directory costs one compare.
- */
 static struct dir_guard *dir_guard_of(struct inode *dir)
 {
 	u32 i, n;
@@ -208,20 +157,9 @@ static struct dir_guard *dir_guard_of(struct inode *dir)
 }
 
 /*
- * The copy's ->lookup.
- *
- * The fast walk has already turned a hidden name N into its mask M and put
- * hash(M) in nd->last; when the dcache had no entry for that pair, this is the
- * cold path that leaves one behind. The dentry it receives is a copy of M with
- * the entry's hash(M). The mask table finds the entry by that hash and the
- * stored mask bytes confirm it -- and the name is then handed to the table this
- * inode had, like any other: the filesystem looks the mask up, finds nothing, and
- * leaves the negative entry itself, so the first walk of a hidden name costs what
- * the first walk of a name that was never installed costs. Nothing here marks that
- * entry or second-guesses its revalidation: it is the filesystem's own, which is
- * what keeps the two names on one path on every walk.
- *
- * Any other name goes to the same table, unchanged.
+ * Replaced ->lookup for protected parents. Hidden names were already rewritten
+ * to their synthetic mask M in lookup_fast(); delegating M to g->orig->lookup()
+ * lets the filesystem miss and populate a normal negative dentry.
  */
 static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags)
@@ -234,11 +172,6 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 	down_read(&g_dir_sem);
 	g = dir_guard_of(dir);
 	if (unlikely(g == NULL)) {
-		/*
-		 * The record is gone but this inode still points at a copy of the operations, so the walk
-		 * must not be told the name does not exist: it is answered by the filesystem itself, the
-		 * way it would have been before this module registered the directory.
-		 */
 		const struct inode_operations *fallback =
 			dir_iop_original(READ_ONCE(dir->i_op));
 
@@ -254,11 +187,6 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 
 		rcu_read_lock();
 		ix = rcu_dereference(g->idx);
-		/*
-		 * The caller's bit first, as in the fast walk: a caller no pair in
-		 * this index names cannot be holding a mask of ours, and the key is
-		 * never made for it.
-		 */
 		if (ix != NULL && dir_index_caller(ix, app))
 			mask = dir_index_mask(ix, dentry->d_name.hash, len,
 					      dir_head8(name, len),
@@ -267,16 +195,6 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 		rcu_read_unlock();
 	}
 	if (mask) {
-		/*
-		 * A mask is a name no directory can hold, so the filesystem finds
-		 * nothing -- and it is the filesystem that leaves the negative entry,
-		 * after the same htree or tree lookup it makes for a name that was never
-		 * installed, and with the state its own revalidation needs. Answering a
-		 * mask here instead, with a negative dentry of this module's own, is what
-		 * made the first walk of a hidden name cheaper than the first walk of an
-		 * absent one; the answer is the filesystem's, exactly as it is for every
-		 * other name.
-		 */
 		res = g->orig->lookup(dir, dentry, flags);
 		up_read(&g_dir_sem);
 		return res;
@@ -286,12 +204,7 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 	return res;
 }
 
-/*
- * One protected parent. The inode is pointed at the module's one copy of the table,
- * which the first registration makes; nothing that was not registered changes, because
- * an inode reaches the copy only by being given it here. Called under g_dir_sem
- * (writing) and g_dir_lock.
- */
+/* Register a protected parent inode; caller holds g_dir_sem (write) and g_dir_lock. */
 int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 {
 	const struct inode_operations *orig;
@@ -396,14 +309,7 @@ static struct dir_names *dir_names_alloc(u32 pair_bits)
 	return s;
 }
 
-/*
- * Lay the staged records out: one entry per distinct name, one pair-table slot
- * per (caller, name), duplicate pairs included once, and the hash of the mask
- * each name will build. This table is read only at publication, to enumerate the
- * pairs, so it may fill a slot by probing until it finds one; the fixed probe
- * budget belongs to the per-parent index, not here. False means an insertion the
- * table cannot undo failed, and the set is refused rather than published short.
- */
+/* Deduplicate staged names, allocate masks in the pool, and fill pair table. */
 static bool dir_names_fill(struct dir_names *s)
 {
 	const u32 n = g_dir_stage_n;
@@ -498,13 +404,6 @@ static struct dir_names *dir_names_build(void)
 {
 	u32 pair_bits = 4;
 
-	/*
-	 * Half full is enough now. The set's pair table is read only while a set is being published -- the query reads
-	 * the perfect table instead -- and an insertion that cannot find a slot in the table at all refuses the set,
-	 * so the load factor governs memory here, not the probe budget of a walk. This table stays in memory for as
-	 * long as the set is kept, so the difference is what every policy change costs: at one eighth full a set of
-	 * 585 pairs held 32 KB of pair table for a table nothing queries.
-	 */
 	while ((1u << pair_bits) <
 		       (g_dir_stage_n != 0 ? g_dir_stage_n * 2u : 1u) &&
 	       pair_bits < 20)
@@ -602,20 +501,10 @@ int dir_names_apply(void)
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, s);
 	dir_guards_index(s);
-	/*
-	 * The replaced set holds nothing a walk can still be reading: the mask bytes are in the pool, the
-	 * name bytes were only read while this set was being laid out, and the index a walk uses points at
-	 * neither. One grace period is therefore all it takes, and the cost of a policy change stops being
-	 * permanent.
-	 */
 	if (old != NULL)
 		kvfree_rcu(old, rcu);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
-	/*
-	 * The records stay: they are what a later policy re-lays out. A stream that replaces this set
-	 * resets them when it begins, and teardown resets them at exit.
-	 */
 	return 0;
 }
 
@@ -666,19 +555,10 @@ void dir_guard_remove_all(void)
 		g_dir_guard[i] = NULL;
 	}
 	dir_stage_reset();
-	/*
-	 * The (caller, uid) pairs are read only while a stream is applied, and no stream arrives after the teardown
-	 * above; holding them past this point would be a leak in the one path that can reach it.
-	 */
 	kvfree(g_uid_pairs);
 	g_uid_pairs = NULL;
 	g_uid_pairs_n = 0;
-	/*
-	 * The mask pool goes back only when no walk was ever handed a pointer into it: with one outstanding, a task
-	 * may be asleep in d_alloc_parallel() with nd->last.name pointing here, and no grace period covers that. A
-	 * device never reaches this teardown -- a protected parent keeps the module pinned -- and if one ever does
-	 * with walks outstanding, the pool is a few bytes per name and is reported rather than freed under a reader.
-	 */
+	// Only free the mask pool if no pointer ever escaped into a sleeping VFS walk.
 	if (g_mask_handed == 0u) {
 		u32 i;
 

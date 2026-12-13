@@ -235,17 +235,7 @@ void tosya_dir_uid_pairs(const u32 *pairs, u32 words)
 	g_uid_pairs_n = copy != NULL ? words : 0u;
 }
 
-/*
- * The masks a stream will need, made before the publication lock is taken.
- *
- * A mask is one small allocation per distinct name, and it used to be made inside the write side of g_dir_sem --
- * which is also the lock every lookup into a protected parent takes for its read side. An allocation there can wait
- * on reclaim, reclaim can touch the filesystem, and a lookup it makes into a protected directory then waits for a
- * read side the writer is holding: a stall that looks like a freeze. Made here, with no lock held, the locked side is
- * left with the layout and the stores.
- *
- * A blob is keyed by the name's hash and length, so asking twice for one costs a probe.
- */
+/* Pre-allocate mask pool entries before taking g_dir_sem to avoid reclaim deadlock. */
 static void dir_mask_pool_prepare(void)
 {
 	u32 key[4];
@@ -266,15 +256,8 @@ int tosya_dir_names_apply(void)
 {
 	int rc;
 
-	/*
-	 * The parents are looked for again here. A module loaded before /data is complete finds only the
-	 * directories that exist then, and a stream that arrives later is the moment the rest can be taken:
-	 * a parent that is not registered answers walks like any other directory, which is how the
-	 * device-encrypted tree stayed unprotected while the credential-encrypted one did not.
-	 */
 	tosya_dir_refresh();
-	/* Where the stream's own records end: the uid names are appended after them, and a later
-	 * policy rebuild cuts the staging back to this point before adding the ones it implies. */
+	// Mark where stream records end so policy updates can re-append uid_<n> names.
 	g_dir_stage_stream_n = g_dir_stage_n;
 	g_dir_stage_stream_names_n = g_dir_stage_names_n;
 	dir_stage_uid_names();
@@ -284,15 +267,7 @@ int tosya_dir_names_apply(void)
 	return rc;
 }
 
-/*
- * The cgroup names a hidden uid owns are derived from the pairs the policy stream carried, so a policy
- * that changes on its own -- a package added, an app id that moved -- would leave every one of them
- * answered from pairs the kernel no longer holds. The set is laid out again here from the records the
- * last names stream carried plus the uid names the current pairs imply, which is one step for both
- * halves and needs nothing from the other side.
- *
- * A set that was never published has nothing to rebuild: the next names stream decides it whole.
- */
+/* Rebuild the published set from the last names stream plus current policy uid pairs. */
 int tosya_dir_names_reapply(void)
 {
 	int rc;

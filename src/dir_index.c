@@ -18,24 +18,14 @@
 #include "dir_internal.h"
 
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
-/*
- * Release a published index after a grace period. The arrays are what a reader inside
- * rcu_read_lock() is looking at (ix->slot, ix->disp, ix->name_key), so they cannot be freed with
- * the publication that replaces them: every names stream application replaces the index of every
- * parent, and a walk that took the pointer a moment earlier is still reading it. One kvfree_rcu()
- * releases the header and the arrays, because they are one allocation.
- */
+// Single-allocation index; release after an RCU grace period.
 void dir_index_free(struct dir_index *ix)
 {
 	if (ix != NULL)
 		kvfree_rcu(ix, rcu);
 }
 
-/*
- * The two multiply-shift constants. A seed picks a pair of them, so a table that
- * cannot be displaced with one seed is tried with another before it grows; the
- * query loads the pair from the index and multiplies exactly twice.
- */
+// Multiply-shift seed pairs tried before growing the table.
 static const u64 dir_ph_a1[DIR_PH_SEEDS] = {
 	0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull, 0x94d049bb133111ebull,
 	0xd6e8feb86659fd93ull, 0xa0761d6478bd642full, 0xe7037ed1a0b428dbull,
@@ -64,11 +54,7 @@ static inline u32 dir_index_pos(const struct dir_index *ix,
 	return (u32)((x * ix->ph_a2) >> ix->shift2);
 }
 
-/*
- * One direct lookup: a bucket, its displacement, one slot, two 64-bit compares.
- * The empty-slot test and the miss select are branchless, and there is no second
- * attempt: publication put every item at the slot this function computes.
- */
+/* Branchless single-slot lookup; empty slots have ent == 0 -> DIR_HIT_NONE. */
 static inline u32 dir_index_lookup(const struct dir_index *ix,
 				   const struct dir_key *key)
 {
@@ -78,30 +64,17 @@ static inline u32 dir_index_lookup(const struct dir_index *ix,
 	const u64 diff = (slot->key.w0 ^ key->w0) | (slot->key.w1 ^ key->w1);
 	const u32 same = (u32)(diff == 0u);
 
-	/*
-	 * An empty slot has ent == 0, so (ent - 1) is DIR_HIT_NONE whether its
-	 * zeroed key matches or not: no separate empty test is needed.
-	 */
 	return (slot->ent - 1u) | (0u - (same ^ 1u));
 }
 
-/*
- * The entry this caller hides, or DIR_HIT_NONE. The caller's bit first: a caller no
- * pair in this index names cannot be answered here, and no key is made for it. Then
- * one key from the values the walk already has and one direct lookup answer the
- * caller's own pair. A caller-0 record is the only pair a caller does not name
- * itself, so a set that has one is flagged at publication and its wildcard key is a
- * second direct lookup -- not a retry of the first, and not a scan: both keys are in
- * the table and each answers at its own slot.
- */
-u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
-			    u32 len, u64 head8, u64 tail8)
+/* Return hidden entry index for (@app, name), or DIR_HIT_NONE. */
+u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash, u32 len,
+		     u64 head8, u64 tail8)
 {
 	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
 	struct dir_key name, key;
 	u32 hit;
 
-	/* One compare, one load, one test, one branch: a caller the set does not name. */
 	if (!dir_index_caller(ix, own_app))
 		return DIR_HIT_NONE;
 	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
@@ -118,20 +91,9 @@ u32 dir_index_hidden(const struct dir_index *ix, u32 app, u32 hash,
 	return hit;
 }
 
-/*
- * The mask direct map's "the table has to answer": not an entry index (those are
- * below TOSYA_HIDDEN_MAX) and not DIR_HIT_NONE, which is a real answer.
- */
+// Sentinel meaning direct map could not decide; fall back to perfect table.
 #define DIR_MASK_SLOT_MISS 0xfffffffeu
 
-/*
- * The cold path's first attempt. Publication put the first stored mask whose hash
- * lands on a position in that position, so one load and one compare find the mask a
- * dentry carries: the four values the key is made from are the four it stored. A
- * position another mask's hash already took, or one the four values do not confirm,
- * is left to the perfect table -- which is exact for every input, so this is only
- * ever a shortcut to the entry that table would name.
- */
 static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
 				      u32 len, u64 head8, u64 tail8)
 {
@@ -140,11 +102,6 @@ static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
 
 	if (v == 0u)
 		return DIR_MASK_SLOT_MISS;
-	/*
-	 * The entry's own four values, compared with the query's: equal means the
-	 * table would answer with this entry, because the first entry a position
-	 * took is also the first the perfect table was given for that key.
-	 */
 	if (ix->mask_hash[e] != hash || ix->mask_len[e] != len ||
 	    dir_head8(ix->mask_ptr[e], len) != head8 ||
 	    dir_tail8(ix->mask_ptr[e], len) != tail8)
@@ -152,10 +109,6 @@ static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
 	return e;
 }
 
-/*
- * The table's own answer: the mask lives in the same table as the names, under a key
- * with the mask domain bit, so this is one direct lookup.
- */
 static u32 dir_index_mask_perfect(const struct dir_index *ix, u32 hash, u32 len,
 				  u64 head8, u64 tail8)
 {
@@ -166,12 +119,8 @@ static u32 dir_index_mask_perfect(const struct dir_index *ix, u32 hash, u32 len,
 	return dir_index_lookup(ix, &key);
 }
 
-/*
- * The entry whose stored mask the dentry carries, when the slow path is handed one:
- * the direct map first, the perfect table when it cannot answer.
- */
-u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
-			  u64 head8, u64 tail8)
+u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len, u64 head8,
+		   u64 tail8)
 {
 	const u32 e = dir_index_mask_slot(ix, hash, len, head8, tail8);
 
@@ -180,11 +129,6 @@ u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len,
 	return dir_index_mask_perfect(ix, hash, len, head8, tail8);
 }
 
-/*
- * How many (caller, name) pairs the published set holds. A pair is what the index answers, so this -- not
- * the number of distinct names -- is what sizes it: a policy names a few uids and hides each of them from
- * many callers, and a table sized by the names would answer for a prefix of the pairs and drop the rest.
- */
 static u32 dir_pair_count(const struct dir_names *s)
 {
 	const u32 slots = 1u << s->pair_bits;
@@ -213,13 +157,7 @@ struct dir_item {
 	u32 ent;
 };
 
-/*
- * Add @key to the publish-time item list unless an identical key is already
- * there. Identical keys are one answer -- a mask repeated by a name-hash
- * collision, or the same pair staged twice -- and the perfect table must not be
- * asked to hold two items at one position. @used is an open-addressed set of
- * item index + 1.
- */
+// Deduplicate @key into @items using open-addressed @used (item index + 1).
 static bool dir_item_add(struct dir_item *items, u32 *used, u32 cap, u32 *n,
 			 const struct dir_key *key, u32 ent)
 {
@@ -245,12 +183,7 @@ static bool dir_item_add(struct dir_item *items, u32 *used, u32 cap, u32 *n,
 	return false;
 }
 
-/*
- * The cold path's direct map: one word per position, holding the first entry whose
- * stored mask hashes there. A position two entries share keeps the first; the other
- * one is answered by the perfect table below, which is why a conflict costs nothing
- * but the fallback.
- */
+// Populate the slow-path direct map (first mask landing on each slot wins).
 static void dir_mask_slot_fill(struct dir_index *ix)
 {
 	u32 i;
@@ -271,15 +204,8 @@ static void dir_mask_slot_fill(struct dir_index *ix)
 #define DIR_FILL_FATAL (-1)
 
 /*
- * Lay @set out in @ix with the seed already in ph_a1/ph_a2. Every mask (domain
- * bit set) and every pair becomes one item; the item list is deduped, buckets are
- * filled in index order, and each bucket scans displacements until all of its
- * keys reach free slots. A generation stamp keeps the in-bucket distinctness
- * test from clearing the slot array between tries.
- *
- * True means every item has a slot and the table has been verified against
- * dir_index_pos(); false means this seed could not do it and the caller tries
- * another seed, then a larger table. A false result never publishes.
+ * Lay @set out in @ix using ph_a1/ph_a2: dedupe all pair and mask keys, place
+ * buckets via displacement search, and return DIR_FILL_OK / _RETRY / _FATAL.
  */
 static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 			  const struct dentry *parent)
@@ -469,7 +395,7 @@ out:
  * instead of half open.
  */
 struct dir_index *dir_index_build(const struct dir_names *set,
-					 const struct dentry *parent)
+				  const struct dentry *parent)
 {
 	const u32 nent = set->nent;
 	const u32 npairs = dir_pair_count(set);

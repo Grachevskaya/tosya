@@ -5,96 +5,51 @@
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
 #define DIR_ALIGN(p) ((u8 *)(((unsigned long)(p) + 7ul) & ~7ul))
 
-/*
- * One name in the published set: hashed for the pair table, kept in the arena,
- * and carrying hash(M) computed at publication. Mask bytes live in the
- * module-lifetime mask pool (dir_mask.c) so they outlive every set.
- */
 struct dir_ent {
-	u64 hash; // the name's hash, for the pair table
+	u64 hash;
 	u32 len;
 	u32 name_off;
-	u32 mask_hash; // hash(M), precomputed at publication
+	u32 mask_hash; // precomputed hash(M)
 };
 
-/*
- * The two-level perfect table a published index holds. The first level sends a
- * key to one of 1 << bucket_bits buckets; publication gives each bucket a
- * displacement such that every key in it lands on a slot of its own in the
- * second level. A query reads that displacement, computes one slot from its own
- * key, and compares the slot it lands on: one table read, no probe run, and no
- * retry after a miss. The table is kept at most 3/5 full, which is what makes a
- * displacement cheap to find and keeps the table smaller than the four-slots-
- * per-pair table it replaces.
- */
+/* Two-level perfect hash table parameters (kept <= 3/5 full). */
 #define DIR_LOAD_NUM 3u
 #define DIR_LOAD_DEN 5u
 #define DIR_SLOT_BITS_MIN 3u
 #define DIR_SLOT_BITS_MAX 20u
-/* Displacements tried for one bucket before the seed changes. */
 #define DIR_DISP_TRIES 1024u
-/* Seeds tried at one size before the table grows. */
 #define DIR_PH_SEEDS 8u
-/* Domain bit: a stored mask is in the same table as the names, and never aliases one. */
+// Domain bit distinguishing stored mask keys from name keys in the same table.
 #define DIR_KEY_MASK_BIT 0x8000000000000000ull
-/*
- * The caller bitmap: one bit per app id, which is what makes dir_index_caller() one
- * load and one test. The wildcard id has no bit of its own -- a caller-0 record is a
- * pair for every caller, so publication sets every bit for it.
- */
 #define DIR_CALLERS_BYTES \
 	(BITS_TO_LONGS(TOSYA_APP_SPAN) * sizeof(unsigned long))
 
-/*
- * A pair slot is the caller and the entry index + 1, packed into one word: the
- * entry only holds the name, and the same name is a different pair for every
- * caller. The caller is an app id (< TOSYA_APP_SPAN = 10000) and the entry
- * index is below TOSYA_HIDDEN_MAX = 8192, so sixteen bits hold each; zero is
- * "empty", which the + 1 keeps out of the entry field.
- */
+// Packed pair slot: upper 16 bits = app id, lower 16 bits = entry index + 1 (0 = empty).
 #define DIR_PAIR_APP(slot) ((slot) >> 16)
 #define DIR_PAIR_ENT(slot) ((slot) & 0xffffu)
 #define DIR_PAIR_MAKE(app, ent) ((((u32)(app)) << 16) | (u32)(ent))
 
-/* dir_hidden_probe()'s answer for a name that is not hidden: no entry index. */
 #define DIR_HIT_NONE 0xffffffffu
 
-/*
- * The published set. It is never written after it is handed over: publication
- * builds it, copies what a query needs into each parent's index, and publishes
- * one pointer. Nothing holds a pointer into a set once its index is built -- the
- * mask bytes a walk can carry live in the pool, and the name bytes are read only
- * while the set is laid out -- so a replaced set is released after a grace period
- * like any other RCU data.
- */
+/* Immutable published name set; released via RCU once replaced. */
 struct dir_names {
-	u64 key0; // this set's token, mixed into every key
+	u64 key0;
 	u64 key1;
-	u32 nent; // distinct names
-	u32 pair_bits; // pair table: 1 << pair_bits slots
+	u32 nent;
+	u32 pair_bits;
 	u32 arena_bytes;
-	u32 key_words[4]; // the token in the form dir_mask_make() takes
-	struct dir_ent *ent; // [nent] distinct names
-	u32 *pair; // [1 << pair_bits], DIR_PAIR_MAKE(caller, ent + 1), 0 = empty
-	u8 *arena; // the names, then a zeroed TOSYA_NAME_MAX tail
-	struct rcu_head rcu; // the set is released by a grace period
+	u32 key_words[4];
+	struct dir_ent *ent; // [nent]
+	u32 *pair; // [1 << pair_bits], DIR_PAIR_MAKE(app, ent + 1), 0 = empty
+	u8 *arena; // name bytes + zeroed TOSYA_NAME_MAX tail
+	struct rcu_head rcu;
 };
 
-/*
- * One key: the name's hash, length, head8 and tail8 folded into 128 bits by
- * dir_key_make(). A probe compares w0 and w1 and nothing else -- no bytes, no
- * length and no second hash.
- */
 struct dir_key {
 	u64 w0;
 	u64 w1;
 };
 
-/*
- * One slot of the perfect table: the key and the entry it answers with. The
- * entry index is stored beside the key, not in it: all 128 bits stay available
- * for the comparison, and zero in @ent is the empty slot.
- */
 struct dir_slot {
 	struct dir_key key;
 	u32 ent; // entry index + 1, 0 = empty
@@ -102,64 +57,45 @@ struct dir_slot {
 };
 
 /*
- * One parent's index of the published set.
- *
- * The VFS hashes a name with the directory it is looked up in as salt, and that number is already in
- * nd->last.hash when the walk hook runs. It is per parent because the salt is, and it is built at
- * publication, so a query compares the number the kernel computed instead of hashing the name again:
- * nothing in the fast path depends on how long the name is.
- *
- * It is one allocation: the header, the slots, the mask's direct map, the caller bitmap, the
- * displacements and the per-entry arrays sit behind the pointers below and are released with the
- * header, after a grace period. A reader takes the pointer with rcu_dereference() inside
- * rcu_read_lock() and reads the arrays through it, so the arrays have to outlive exactly what the
- * header does.
- *
- * Two of those arrays carry the query out of the table entirely. @callers holds one bit per app id,
- * set at publication for every caller a pair names, so a caller no pair names is answered "nothing
- * is hidden" by one bit test and never reaches dir_key_make(). @mask_slot is the cold path's direct
- * map: a stored mask's own hash, masked to the table's size, points straight at its entry, so the
- * slow path reads one word where it used to multiply its key through the perfect table again.
+ * Per-parent perfect hash index of the published set (single RCU allocation).
+ * Keyed by the VFS salted full_name_hash(parent, name) so fast-path queries
+ * reuse nd->last.hash directly; @callers filters untagged/unlisted callers in
+ * one bit test and @mask_slot direct-maps stored masks on the slow path.
  */
 struct dir_index {
-	u64 key0; // the set's token, copied so a query loads it from here
+	u64 key0;
 	u64 key1;
-	u64 ph_a1; // first level: multiply-shift into a bucket
-	u64 ph_a2; // second level: multiply-shift into a slot
+	u64 ph_a1;
+	u64 ph_a2;
 	u32 nent;
-	u32 bits; // second level: 1 << bits slots
-	u32 bucket_bits; // first level: 1 << bucket_bits buckets
-	u32 shift1; // 64 - bucket_bits
-	u32 shift2; // 64 - bits
-	u32 has_wild; // this set has a caller-0 pair
-	u32 mask_pos_mask; // @mask_slot's size: (1 << bits) - 1
-	u32 bytes; // the whole allocation, so a test can print it
-	struct dir_slot *slot; // [1 << bits] keyed by the caller and the name
-	u32 *mask_slot; // [1 << bits] a stored mask's entry index + 1
-	unsigned long *callers; // [BITS_TO_LONGS(span)] the app ids a pair names
-	u32 *disp; // [1 << bucket_bits] displacement per bucket
-	struct dir_key *name_key; // [nent] the name's 128-bit key
-	const u8 **mask_ptr; // [nent] into the mask pool, one load from a hit
-	u32 *mask_len; // [nent] the mask's length, which is the name's
+	u32 bits;
+	u32 bucket_bits;
+	u32 shift1;
+	u32 shift2;
+	u32 has_wild;
+	u32 mask_pos_mask;
+	u32 bytes;
+	struct dir_slot *slot; // [1 << bits]
+	u32 *mask_slot; // [1 << bits] direct map for stored masks (ent + 1)
+	unsigned long *callers; // [BITS_TO_LONGS(TOSYA_APP_SPAN)]
+	u32 *disp; // [1 << bucket_bits]
+	struct dir_key *name_key; // [nent]
+	const u8 **mask_ptr; // [nent] pointers into module-lifetime mask pool
+	u32 *mask_len; // [nent]
 	u32 *name_hash; // [nent] full_name_hash(parent, name)
 	u32 *mask_hash; // [nent] full_name_hash(parent, mask)
 	struct rcu_head rcu;
 };
 
-/*
- * One protected parent: the inode, the dentry the cache is asked through, the
- * table it had, and its index of the published set. The numbers are the record's
- * identity in a report; a lookup finds it by its inode, after one pointer compare
- * against the copy its filesystem was given.
- */
 struct dir_guard {
 	struct inode *inode;
 	struct dentry *dentry;
 	const struct inode_operations *orig;
-	const struct inode_operations *iop; // the copy this parent points at
+	const struct inode_operations
+		*iop; // per-fs copy with ->lookup = tosya_lookup
 	u64 ino;
 	dev_t dev;
-	struct dir_index __rcu *idx; // this parent's index of the published set
+	struct dir_index __rcu *idx;
 };
 
 // One record waiting for the end of its stream.
@@ -234,12 +170,6 @@ static inline int dir_caller_app_of(u32 caller, u32 *app)
 	return 0;
 }
 
-/*
- * Mixing for the mask bytes and for the pair table. Nothing here is random per
- * call: the same name and the same token give the same mask, so a published set
- * keeps the bytes and hash it was built with, and a new token gives every name a
- * new mask.
- */
 static inline u64 dir_mix64(u64 x)
 {
 	x += 0x9e3779b97f4a7c15ull;
@@ -248,13 +178,7 @@ static inline u64 dir_mix64(u64 x)
 	return x ^ (x >> 31);
 }
 
-/*
- * One name's key, made by the same function at publication and at query. The four
- * values a query has -- the VFS hash, the length, the first and last eight bytes --
- * are folded through a splitmix64 chain with the module's token; the result is two
- * words that a probe compares and nothing else. With the token unknown, a name that
- * matches both words is a 128-bit target, not a 32-bit hash.
- */
+// Fold (token, VFS hash, len, head8, tail8) into a 128-bit key.
 static inline struct dir_key dir_key_make(u64 key0, u64 key1, u32 hash, u32 len,
 					  u64 head8, u64 tail8)
 {
@@ -270,13 +194,7 @@ static inline struct dir_key dir_key_make(u64 key0, u64 key1, u32 hash, u32 len,
 	return k;
 }
 
-/*
- * The key a pair slot holds: the name's key with the caller mixed in. Zero is not
- * a caller -- app ids start at zero but the reserved wildcard is TOSYA_APP_SPAN --
- * so the + 1 keeps the empty slot's zeroed key from ever naming a pair. Two odd
- * multipliers put the caller into both words: for one name distinct callers give
- * distinct words, and a probe still compares only the two words.
- */
+// Mix caller app id (+1 so empty zeroed slots never match) into a name key.
 static inline struct dir_key dir_pair_key(const struct dir_key *name, u32 app)
 {
 	const u64 a = (u64)app + 1u;
@@ -287,13 +205,7 @@ static inline struct dir_key dir_pair_key(const struct dir_key *name, u32 app)
 	return k;
 }
 
-/*
- * The first -- or, with @tail, the last -- eight bytes of a name as one
- * little-endian word. Only min(len, 8) bytes are read, never past either end,
- * and the loop is bounded by eight rather than by len: a query's work does not
- * grow with the name. For len <= 8 both ends are the same word, which is what
- * publication stores in both fields.
- */
+// Read up to 8 leading (or trailing if @tail) bytes as a little-endian word.
 static inline u64 dir_edge8(const u8 *name, u32 len, bool tail)
 {
 	const u32 n = len < 8u ? len : 8u;
@@ -302,11 +214,6 @@ static inline u64 dir_edge8(const u8 *name, u32 len, bool tail)
 
 	if (tail && len > 8u)
 		name += len - 8u;
-	/*
-	 * A full edge is one load, not eight iterations: with len >= 8 the loop
-	 * below would read exactly these bytes anyway.  The kernel and the host
-	 * tests are little-endian; the loop is the definition the load matches.
-	 */
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 	if (n == 8u) {
 		memcpy(&v, name, sizeof(v));
