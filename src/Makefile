@@ -41,7 +41,8 @@ endif
 
 obj-m += tosya.o
 tosya-objs := main.o patch.o callsite.o inline_alloc.o status.o tag.o hooks.o \
-	inode_hook.o dir_hook.o policy.o netlink.o
+	inode_index.o inode_hook.o dir_mask.o dir_index.o dir_guard.o dir_hook.o \
+	policy.o policy_build.o netlink.o
 
 ifeq ($(strip $(LSE_HDR)$(SP_REG)$(KGDB_BRK)),)
 else
