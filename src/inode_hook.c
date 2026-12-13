@@ -48,12 +48,12 @@ int tosya_shadow_open(struct inode *inode, struct file *file)
 		return op->open != NULL ? op->open(inode, file) : 0;
 	s = container_of(op, struct tosya_shadow, fops);
 
-	// Verify (dev, ino) in case an inode reused a shadowed table.
-	if (s->dev != tosya_encode_dev(inode->i_sb->s_dev) ||
-	    s->ino != inode->i_ino)
-		return s->orig_open ? s->orig_open(inode, file) : 0;
-	if (tosya_tag_pending())
-		tosya_tag_name(s->app);
+	if (tosya_tag_pending()) {
+		// Verify (dev, ino) in case an inode reused a shadowed table.
+		if (s->dev == tosya_encode_dev(inode->i_sb->s_dev) &&
+		    s->ino == inode->i_ino)
+			tosya_tag_name(s->app);
+	}
 	return s->orig_open ? s->orig_open(inode, file) : 0;
 }
 

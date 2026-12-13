@@ -109,10 +109,13 @@ int tosya_dir_names_reapply(void);
 void tosya_token_get(u32 out[4]);
 struct qstr;
 void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
+struct inode;
 struct dentry;
 /* Look up (parent, last) in the per-parent perfect table; sets mask_bytes/mask_hash on hit. */
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash);
+/* Direct lookup_fast() entry for already-confirmed protected parent inodes. */
+void tosya_dir_walk_qstr(struct inode *dir, struct qstr *last);
 u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
 
@@ -131,16 +134,29 @@ u32 tosya_apk_stream_finish(void);
 
 void tosya_tag_name(u32 app);
 void tosya_tag_close(void);
+#ifdef TOSYA_SHADOW_TEST
 bool tosya_tag_pending(void);
+#else
+static __always_inline bool tosya_tag_pending(void)
+{
+	return (READ_ONCE(task_thread_info(current)->flags) &
+		TOSYA_TAG_PENDING) != 0;
+}
+#endif
 
 struct pt_regs;
 
 #include <linux/rcupdate.h>
 
-/* First member of struct policy so the inlined fast path reads both from g_pol. */
+/* First member of struct policy so the inlined fast path reads one cache line from g_pol. */
 struct policy_hot {
 	const u16 *cid;
+	const struct uid_pair *tgt;
+	const u64 *mask_pool;
 	u32 wild;
+	u32 nlines_mask;
+	u32 nprobe;
+	u32 nmask_words;
 };
 
 struct policy;
@@ -164,44 +180,6 @@ static __always_inline u32 tosya_tag_app(void)
 		     TOSYA_TAG_MASK);
 }
 
-/* Fast-path UID hiding check; callers with rules continue in policy_lookup_slow(). */
-static __always_inline u32 policy_query(uid_t target)
-{
-	const u32 tag_app = tosya_tag_app();
-	const u32 app =
-		tag_app -
-		1u; // the tag carries the app id + 1; the tables are indexed by the id
-	struct policy_hot *hot;
-	u32 cid;
-
-	if (unlikely(tag_app == 0)) {
-		policy_tagless_note();
-		return 0;
-	}
-	if (unlikely((u32)target < POLICY_APP_ID_MIN))
-		return 0;
-	if (likely((u32)target < 100000u)) {
-		if ((u32)target == app + POLICY_APP_ID_MIN)
-			return 0;
-	} else if ((u32)target % 100000u == app + POLICY_APP_ID_MIN) {
-		return 0;
-	}
-	rcu_read_lock();
-	// struct policy_hot is the first member of the snapshot, so this is the same object.
-	hot = (struct policy_hot *)rcu_dereference(g_pol);
-	cid = policy_cid_hot(hot, app);
-	if (likely(cid == POLICY_ID_NONE && !hot->wild)) {
-		rcu_read_unlock();
-		return 0;
-	}
-	cid = policy_lookup_slow(target, hot, cid);
-	rcu_read_unlock();
-	return cid;
-}
-
-// The first bytes of a symbol about to be copied, when the debug key is on.
-void tosya_debug_dump(const char *name, unsigned long addr, unsigned long size);
-
 static __always_inline u64 tosya_select(u64 when_true, u64 when_false,
 					u32 nonzero)
 {
@@ -219,6 +197,73 @@ static __always_inline u64 tosya_select(u64 when_true, u64 when_false,
 	return nonzero ? when_true : when_false;
 #endif
 }
+
+/* Fast-path UID hiding check; inlines the common nprobe == 1 lookup. */
+static __always_inline u32 policy_query(uid_t target)
+{
+	const u32 tag_app = tosya_tag_app();
+	const u32 app =
+		tag_app -
+		1u; // the tag carries the app id + 1; the tables are indexed by the id
+	const struct policy_hot *hot;
+	u32 cid, res;
+
+	if (unlikely(tag_app == 0)) {
+		policy_tagless_note();
+		return 0;
+	}
+	if (unlikely((u32)target < POLICY_APP_ID_MIN))
+		return 0;
+	if (likely((u32)target < 100000u)) {
+		if ((u32)target == app + POLICY_APP_ID_MIN)
+			return 0;
+	} else if ((u32)target % 100000u == app + POLICY_APP_ID_MIN) {
+		return 0;
+	}
+	rcu_read_lock();
+	// struct policy_hot is the first member of the snapshot, so this is the same object.
+	hot = (const struct policy_hot *)rcu_dereference(g_pol);
+	cid = policy_cid_hot(hot, app);
+	if (likely(cid == POLICY_ID_NONE && !hot->wild)) {
+		rcu_read_unlock();
+		return 0;
+	}
+	if (likely(hot->nprobe == 1u)) {
+		const u32 t = (u32)target;
+		const u32 h = t ^ (t >> 15);
+		const u32 sub = h & (POLICY_WAY - 1);
+		const u32 unit = (h >> 3) & hot->nlines_mask;
+		const struct uid_pair *sl =
+			&hot->tgt[(size_t)unit * POLICY_WAY + sub];
+		const u32 eq = (sl->target == t);
+		u32 bit, hit, wild;
+
+		if (likely(hot->nmask_words == 1u)) {
+			bit = (u32)((hot->mask_pool[sl->mask_id] >>
+				     (cid & 63)) &
+				    1u);
+		} else {
+			const u32 w = (cid == POLICY_ID_NONE) ? 0u : (cid >> 6);
+
+			bit = (u32)((hot->mask_pool[(size_t)sl->mask_id *
+							    hot->nmask_words +
+						    w] >>
+				     (cid & 63)) &
+				    1u);
+		}
+		hit = eq & bit & (cid != POLICY_ID_NONE);
+		wild = eq & ((u32)sl->flags >> 15);
+		res = (u32)tosya_select((u64)(t | POLICY_UID_MASK_BIT), (u64)0,
+					hit | wild);
+	} else {
+		res = policy_lookup_slow(target, hot, cid);
+	}
+	rcu_read_unlock();
+	return res;
+}
+
+// The first bytes of a symbol about to be copied, when the debug key is on.
+void tosya_debug_dump(const char *name, unsigned long addr, unsigned long size);
 
 void tosya_apk_remove(void); // put every inode back (module exit)
 void tosya_tag_adopt(u32 old_uid, u32 new_uid);

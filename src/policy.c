@@ -31,7 +31,15 @@ static u64 dummy_mask_pool[POLICY_MIN_LINES * POLICY_WAY];
 static u16 dummy_cid[POLICY_APP_ID_SPAN];
 
 struct policy g_policy_empty = {
-	.hot = { .cid = dummy_cid, .wild = 0 },
+	.hot = {
+		.cid = dummy_cid,
+		.tgt = dummy_tgt,
+		.mask_pool = dummy_mask_pool,
+		.wild = 0,
+		.nlines_mask = POLICY_MIN_LINES - 1,
+		.nprobe = POLICY_WAY,
+		.nmask_words = 1,
+	},
 	.tgt = dummy_tgt,
 	.mask_pool = dummy_mask_pool,
 	.cid = dummy_cid,
@@ -57,7 +65,12 @@ void policy_publish(struct policy *np)
 	struct policy *old;
 
 	np->hot.cid = np->cid;
+	np->hot.tgt = np->tgt;
+	np->hot.mask_pool = np->mask_pool;
 	np->hot.wild = np->wild;
+	np->hot.nlines_mask = np->nlines - 1u;
+	np->hot.nprobe = np->nprobe;
+	np->hot.nmask_words = np->nmask_words;
 	old = xchg(&g_pol, np);
 	synchronize_rcu();
 	policy_release(old);

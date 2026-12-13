@@ -7,7 +7,9 @@
 #include <linux/mm.h>
 #include <linux/rcupdate.h>
 
+#ifdef TOSYA_SHADOW_TEST
 bool tosya_tag_pending(void);
+#endif
 void tosya_tag_name(u32 app);
 
 struct tosya_shadow {

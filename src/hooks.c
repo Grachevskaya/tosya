@@ -245,18 +245,6 @@ confirmed:
 
 static u32 g_nd_last_off;
 
-static noinline void tosya_lookup_fast_guarded(void *nd, struct dentry *parent)
-{
-	struct qstr *last = (struct qstr *)((u8 *)nd + g_nd_last_off);
-	const u8 *mask_bytes = last->name;
-	u32 mask_hash = last->hash;
-	bool hit;
-
-	hit = tosya_dir_walk_last(parent, last, &mask_bytes, &mask_hash);
-	last->name = hit ? mask_bytes : last->name;
-	last->hash = hit ? mask_hash : last->hash;
-}
-
 __attribute__((hot)) static noinline struct dentry *__nocfi
 tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
 {
@@ -266,7 +254,8 @@ tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
 
 	if (unlikely(iop >= &g_dir_iop[0] &&
 		     iop < &g_dir_iop[READ_ONCE(g_dir_fs)]))
-		tosya_lookup_fast_guarded(nd, parent);
+		tosya_dir_walk_qstr(dir,
+				    (struct qstr *)((u8 *)nd + g_nd_last_off));
 	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
 }
 

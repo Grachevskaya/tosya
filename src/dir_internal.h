@@ -88,6 +88,7 @@ struct dir_index {
 };
 
 struct dir_guard {
+	struct dir_index __rcu *idx;
 	struct inode *inode;
 	struct dentry *dentry;
 	const struct inode_operations *orig;
@@ -95,7 +96,6 @@ struct dir_guard {
 		*iop; // per-fs copy with ->lookup = tosya_lookup
 	u64 ino;
 	dev_t dev;
-	struct dir_index __rcu *idx;
 };
 
 // One record waiting for the end of its stream.
@@ -178,7 +178,7 @@ static inline u64 dir_mix64(u64 x)
 	return x ^ (x >> 31);
 }
 
-// Fold (token, VFS hash, len, head8, tail8) into a 128-bit key.
+// Fold (token, VFS hash, len, head8, tail8) into a 128-bit key (2 parallel mixes).
 static inline struct dir_key dir_key_make(u64 key0, u64 key1, u32 hash, u32 len,
 					  u64 head8, u64 tail8)
 {
@@ -187,10 +187,8 @@ static inline struct dir_key dir_key_make(u64 key0, u64 key1, u32 hash, u32 len,
 	const u64 h = head8 ^ ((head8 << 1) | (head8 >> 63));
 	const u64 t = tail8 ^ ((tail8 << 32) | (tail8 >> 32));
 
-	k.w0 = dir_mix64(key0 ^ hl);
-	k.w0 = dir_mix64(k.w0 ^ h ^ t);
-	k.w1 = dir_mix64(key1 ^ hl ^ h);
-	k.w1 = dir_mix64(k.w1 ^ t ^ k.w0);
+	k.w0 = dir_mix64(key0 ^ hl ^ h ^ t);
+	k.w1 = dir_mix64(key1 ^ (hl + h) ^ t);
 	return k;
 }
 
@@ -208,19 +206,18 @@ static inline struct dir_key dir_pair_key(const struct dir_key *name, u32 app)
 // Read up to 8 leading (or trailing if @tail) bytes as a little-endian word.
 static inline u64 dir_edge8(const u8 *name, u32 len, bool tail)
 {
-	const u32 n = len < 8u ? len : 8u;
 	u64 v = 0;
 	u32 i;
 
-	if (tail && len > 8u)
-		name += len - 8u;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-	if (n == 8u) {
+	if (likely(len >= 8u)) {
+		if (tail)
+			name += len - 8u;
 		memcpy(&v, name, sizeof(v));
 		return v;
 	}
 #endif
-	for (i = 0; i < n; i++)
+	for (i = 0; i < len && i < 8u; i++)
 		v |= (u64)name[i] << (i * 8u);
 	return v;
 }

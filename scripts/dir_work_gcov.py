@@ -28,7 +28,7 @@ WANTED = (
     ("slot_reads", "const struct dir_slot *slot = &ix->slot[pos];", 1),
     ("key_compares", "const u32 same = (u32)(diff == 0u);", 1),
     ("hit_selects", "return (slot->ent - 1u) | (0u - (same ^ 1u));", 1),
-    ("guard_visits", "if (READ_ONCE(g_dir_guard_inode[i]) == dir)", 1),
+    ("guard_visits", "if (READ_ONCE(g_dir_guard_ht[pos].inode) == dir)", 1),
     ("walk_last_calls",
      "bool tosya_dir_walk_last(struct dentry *parent,", 1),
     ("mask_find_calls", "u32 dir_index_mask(const struct dir_index *ix,",

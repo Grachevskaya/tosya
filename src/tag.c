@@ -164,12 +164,6 @@ void tosya_tag_adopt(u32 old_uid, u32 new_uid)
 	tosya_ti_flags_rmw(current, TOSYA_TAG_CLEAR, TOSYA_TAG_SET(app + 1u));
 }
 
-bool tosya_tag_pending(void)
-{
-	return (READ_ONCE(task_thread_info(current)->flags) &
-		TOSYA_TAG_PENDING) != 0;
-}
-
 // ---- naming an isolated child from the apk it opens ----
 
 /*
