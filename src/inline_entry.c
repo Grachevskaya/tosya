@@ -109,15 +109,12 @@ static int entry_body_safe(const unsigned int *src, size_t len,
 		unsigned long target;
 		unsigned int bits = 0, field = 0;
 
-		/* An indirect branch keeps its destination in a register: there is no field here to
-		 * read and nothing to redirect, so a replay of it could carry a target this path never
-		 * wrote. Refused, the same way a branch back into the patch is. */
 		/*
-		 * An indirect branch keeps its destination in a register. Only the displaced prefix is
-		 * moved, so an indirect branch further down the function is not relocated and cannot land
-		 * inside the window unless something took the entry as an address -- which a caller that
-		 * asks for it accepts, because the stub is re-entrant: the name it rewrites is already the
-		 * mask on the second pass, so a replay changes nothing.
+		 * An indirect branch keeps its destination in a register: there is nothing to relocate
+		 * and nothing to redirect, so a replay of the entry could carry a target this path never
+		 * wrote. A caller that does not accept replays refuses here; a caller that does accepts
+		 * them because the stub is re-entrant -- the name it rewrites is already the mask on the
+		 * second pass, so a replay changes nothing.
 		 */
 		if (!allow_indirect && ((word & 0xfffffc1fu) == 0xd61f0000u ||
 					(word & 0xfffffc1fu) == 0xd63f0000u))

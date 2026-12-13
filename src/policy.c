@@ -135,7 +135,8 @@ static bool uid_hash_bits_ok(u32 bits)
 }
 
 /*
- * Scan find_user() for the instruction the formula is built from. aarch64:
+ * Scan find_user() for the instruction the formula is built from. Clang emits
+ * __uidhashfn as one ADD with a shifted operand: aarch64
  *   add wA, wN, wN, lsr #BITS      (Rn == Rm, shift = LSR)
  *   and wA, wA, #(SZ-1)
  */
@@ -147,11 +148,6 @@ static bool detect_uid_hash(struct uid_hash *out)
 	for (i = 0; i + 4 < 128; i++) {
 		u32 w0 = READ_ONCE(code[i]);
 
-		/*
-     * __uidhashfn: clang emits it as one ADD with a shifted operand
-     *   add wA, wN, wN, lsr #BITS      (Rn == Rm, shift = LSR)
-     *   and wA, wA, #(SZ-1)
-     */
 		if ((w0 & 0xFFE00000u) == 0x0B400000u &&
 		    ((w0 >> 5) & 0x1Fu) == ((w0 >> 16) & 0x1Fu)) {
 			u32 bits = (w0 >> 10) & 0x3Fu;
@@ -533,7 +529,6 @@ static void policy_publish(struct policy *np)
 {
 	struct policy *old;
 
-	// The inlined half reads these out of the snapshot the swap publishes.
 	np->hot.cid = np->cid;
 	np->hot.wild = np->wild;
 	old = xchg(&g_pol, np);
@@ -642,8 +637,10 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		l.cid = NULL;
 	}
 
-	/* Publish first, so the self-check answers through the snapshot a caller
-   * would see. */
+	/*
+	 * Publish first, so the self-check answers through the snapshot a caller
+	 * would see.
+	 */
 	if (ok)
 		policy_publish(np);
 
@@ -768,23 +765,8 @@ static u32 policy_index_mode(u32 target, u32 mirror, u32 shift)
 }
 
 /*
- * The layout, in one place.
+ * Invariants that cross the files this one is read with.
  *
- * A target occupies one line: the index is the top bits of a 64-bit product of the uid, and the
- * line is read in full, so which slot of it a target sits in never changes what a query touches.
- * The caller is matched exactly -- the caller table builds a one-hot word, so a caller that is not
- * in the policy gets a zero and cannot match a target's mask by accident, which a shared mask bit
- * would do. Masks are interned, one entry per distinct set of callers: one per slot would be tens of
- * megabytes for the handful of sets a policy has. Cost is fixed: POLICY_WAY slot loads plus
- * POLICY_CALLERS comparisons from fixed offsets, no loop over data, no data branch, and the table
- * (16 lines = 1 KB at 7 hash bits) stays in L1. A policy that does not fit the pooled layout falls
- * back to a hash over a table sized from the target count, blended branch-free.
- *
- * The identity tag and the window bit live in the high bits of thread_info.flags, the same word as
- * the TIF_* bits the rest of the kernel updates with set_bit()/clear_bit(): a read-modify-write of
- * the module's own would lose a TIF_* bit set in between, so the word moves with a compare-and-swap. A task
- * that is named keeps its name -- the naming runs on another thread of the same group, and every
- * hiding rule hangs on that name -- and a task that already carries one is never re-tagged.
  * Security hooks are reached by writing out the declaration this module is built against and
  * choosing it by version, never by resolving a symbol by name and never through a function pointer:
  * on GKI a mismatched indirect call is a KCFI failure, which is a panic.
@@ -827,12 +809,6 @@ static u32 mask_bit(const u64 *m, u32 cid)
 }
 
 /*
- * A select the compiler cannot undo. "?:" and the mask that means the same thing both get
- * turned back into a branch when the compiler thinks that is cheaper, and a branch on the
- * answer is exactly what must not exist here: a predictor can learn it and a clock can see
- * it. cmp + csel, two instructions, the same two whatever the answer is.
- */
-/*
  * Continue a query with the already-selected snapshot and caller id. The caller holds the RCU read
  * lock from the hot-path identity check until the result has been read.
  */
@@ -845,11 +821,11 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 	u32 repl = 0, hit = 0, wild = 0, rk = 0, k, unit, sub, eq, bit, h;
 	const struct uid_pair *sl;
 	/*
-   * One hash for both the line and the slot inside it: the kernel's own uid
-   * hash gives the bucket line directly (8 buckets per line) and its low bits
-   * give the starting slot, so the hot path hashes the target once instead of
-   * twice.
-   */
+	 * One hash for both the line and the slot inside it: the kernel's own uid
+	 * hash gives the bucket line directly (8 buckets per line) and its low bits
+	 * give the starting slot, so the hot path hashes the target once instead of
+	 * twice.
+	 */
 	h = policy_bucket(t, g_hash.bits);
 	sub = h & (POLICY_WAY - 1);
 	{
@@ -912,18 +888,10 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 }
 
 /*
- * The hook path. The identity is the task tag: a process zygote did not hand an
- * app uid to has no hiding rules of its own, and a tagged one answers as the
- * app it was born as however often it changes uid afterwards. The caller
- * argument is deliberately ignored.
- *
- * The lookup. The tag is the only identity source: it is written where an
- * identity is created, so an untagged process is one that already existed when
- * the module was loaded, and it gets no rules at all rather than an identity
- * derived from a uid that anything could have changed.
- *
- * The inode side -- the base.apk whose ->open is replaced so the first file of
- * its own code that an isolated child opens names it -- is in inode_hook.c.
+ * The tag is the only identity source: it is written where an identity is
+ * created, so an untagged process is one that already existed when the module
+ * was loaded, and it gets no rules at all rather than an identity derived from
+ * a uid that anything could have changed.
  *
  * The cold paths are kept out of line so the query itself stays small enough to inline, and the
  * one below is where the wait for a name ends: an isolated child that is still unnamed but already
@@ -957,7 +925,7 @@ static noinline void tosya_warn_untagged(void)
  */
 void noinline policy_tagless_note(void)
 {
-	if (tosya_tag_pending_here())
+	if (tosya_tag_pending())
 		tosya_close_pending();
 	else
 		tosya_warn_untagged();

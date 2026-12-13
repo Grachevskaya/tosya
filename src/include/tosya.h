@@ -234,7 +234,7 @@ u32 tosya_apk_stream_finish(void);
 
 void tosya_tag_name(u32 app);
 void tosya_tag_close(void);
-bool tosya_tag_pending_here(void);
+bool tosya_tag_pending(void);
 
 struct pt_regs;
 

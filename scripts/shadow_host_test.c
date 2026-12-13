@@ -310,7 +310,7 @@ static struct super_block *host_user_get_super(dev_t dev, bool rw)
 /* The block asks the tag record two questions (see tag.c): nothing here is
  * waiting for a name, and the name itself is what the test that follows checks
  * by hand rather than through the hook. */
-bool tosya_tag_pending_here(void)
+bool tosya_tag_pending(void)
 {
 	return false;
 }

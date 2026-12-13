@@ -25,8 +25,6 @@
 #include <linux/version.h>
 
 #include "tosya.h"
-// KAUX_OP_*: the actions a stream record can carry
-#include "kaux.h"
 
 // the host test has no inodes to shadow
 #ifndef TOSYA_HOST_TEST
@@ -46,7 +44,7 @@
  * Asked from the open path, declared here so the block carries its own dependencies (the host test
  * lifts it out of this file unchanged).
  */
-bool tosya_tag_pending_here(void);
+bool tosya_tag_pending(void);
 void tosya_tag_name(u32 app);
 
 struct tosya_shadow {
@@ -409,7 +407,7 @@ static int tosya_shadow_open(struct inode *inode, struct file *file)
 	if (s->dev != tosya_encode_dev(inode->i_sb->s_dev) ||
 	    s->ino != inode->i_ino)
 		return s->orig_open ? s->orig_open(inode, file) : 0;
-	if (tosya_tag_pending_here())
+	if (tosya_tag_pending())
 		tosya_tag_name(s->app);
 	return s->orig_open ? s->orig_open(inode, file) : 0;
 }
@@ -524,10 +522,6 @@ __maybe_unused static void shadow_drop_id(u32 dev, u64 ino)
 	 */
 }
 
-/*
- * Streaming: one record names one file and carries its generation. ADD goes through
- * shadow_arm, DEL through shadow_drop_id (parking); the two share code, not meaning.
- */
 /*
  * The inode that carried a record is being reclaimed. Nothing can reach the record through it any
  * more, so it is marked for the next push to take out -- not freed here, because a reader may still
@@ -756,6 +750,10 @@ void tosya_apk_shadow_sweep(void)
 	mutex_unlock(&g_shadow_lock);
 }
 
+/*
+ * Streaming: one record names one file and carries its generation. ADD goes through
+ * shadow_arm, DEL through shadow_drop_id (parking); the two share code, not meaning.
+ */
 int tosya_apk_stream(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
 		     u32 bytes)
 {

@@ -63,23 +63,6 @@ static int __init tosya_init(void)
 	 * this point. Individual unsupported tiers report their own status. */
 	pr_info("tosya: ready (%d hook(s))\n", hooks_install());
 
-	/*
-	 * Take the module's own name back off the list.
-	 *
-	 * A loaded module announces itself three times -- a directory under
-	 * /sys/module, an entry in /proc/modules, and the symbols it exports in
-	 * /proc/kallsyms -- and all three are generated from the two structures
-	 * removed here. Nothing in userspace has any business reading the name of
-	 * this module, and whatever a hidden-uid guard is for is defeated by a
-	 * module that can be found by listing them.
-	 *
-	 * It cannot fail and needs no undo: the kobject is only unlinked from
-	 * sysfs, and the module list only loses its node. Module parameters are
-	 * already read (the loader does that before init runs), so nothing that
-	 * has been set up here stops working. This has to stay the last thing init
-	 * does: until hooks_install has run, an error return is still possible, and
-	 * a module that fails after this point would be freed with its name gone.
-	 */
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 	list_del(&THIS_MODULE->list);
 

@@ -49,9 +49,6 @@ static void tosya_ti_flags_rmw(struct task_struct *t, unsigned long clear,
 	} while (cmpxchg(p, old, new) != old);
 }
 
-/*
- * Mark one thread as waiting for a name; false when it is already named or already waiting.
- */
 static bool tosya_ti_mark_pending_one(struct task_struct *t)
 {
 	unsigned long *p = (unsigned long *)&task_thread_info(t)->flags;
@@ -139,9 +136,7 @@ void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid)
 		 * An isolated child. Nothing in its own state names the app it belongs to: the context is
 		 * shared, the supplementary groups are the pool's and its parent is the zygote. It is
 		 * marked here so the first file it opens can name it; until one does it answers as a
-		 * process with no rules of its own. The mark is the mark and nothing else: a name that
-		 * arrives while this is in flight is the answer this was racing, and it is never taken
-		 * away.
+		 * process with no rules of its own.
 		 */
 		if (tosya_ti_mark_pending(current))
 			pr_info("tosya: iso birth uid %u marked, awaiting the apk it opens\n",
@@ -186,19 +181,13 @@ void tosya_tag_adopt(u32 old_uid, u32 new_uid)
 	tosya_ti_flags_rmw(current, TOSYA_TAG_CLEAR, TOSYA_TAG_SET(app + 1u));
 }
 
-bool tosya_tag_pending_here(void)
+bool tosya_tag_pending(void)
 {
 	return (READ_ONCE(task_thread_info(current)->flags) &
 		TOSYA_TAG_PENDING) != 0;
 }
 
 // ---- naming an isolated child from the apk it opens ----
-
-static bool tosya_tag_pending(void)
-{
-	return (READ_ONCE(task_thread_info(current)->flags) &
-		TOSYA_TAG_PENDING) != 0;
-}
 
 /*
  * The identity belongs to the process, not to the thread that happened to open

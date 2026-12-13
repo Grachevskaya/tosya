@@ -1237,12 +1237,6 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 	return hit != 0u;
 }
 
-/*
- * The record of one protected inode. One load and one compare come first: every inode
- * this module protects points at the module's one table, and no other inode does, so a
- * parent that was never registered leaves here -- the record scan below is only reached
- * by an inode that is one of ours, and a walk of any other directory costs one compare.
- */
 /* Whether this table is one of the copies this module installs: one range check on a contiguous array. */
 static inline bool dir_iop_is_ours(const struct inode_operations *iop)
 {
@@ -1283,6 +1277,12 @@ dir_iop_for(struct super_block *sb, const struct inode_operations *orig)
 	return &g_dir_iop[g_dir_fs - 1u];
 }
 
+/*
+ * The record of one protected inode. One load and one compare come first: every inode
+ * this module protects points at the module's one table, and no other inode does, so a
+ * parent that was never registered leaves here -- the record scan below is only reached
+ * by an inode that is one of ours, and a walk of any other directory costs one compare.
+ */
 static struct dir_guard *dir_guard_of(struct inode *dir)
 {
 	u32 i, n;
