@@ -90,13 +90,16 @@ dir_walk_guarded(struct dir_guard *g, const struct qstr *last,
 		 const u8 **mask_bytes, u32 *mask_hash)
 {
 	const struct dir_index *ix;
-	u32 app, idx, hit;
+	const u8 *mptr;
+	u32 app, idx, hit, safe_idx, mhash;
 
 	app = dir_caller_app();
 	if (app == POLICY_ID_NONE)
 		return false;
 	ix = rcu_dereference(g->idx);
-	if (ix != NULL) {
+	if (unlikely(ix == NULL))
+		return false;
+	{
 		const u64 head8 = dir_head8(last->name, last->len);
 		const u64 tail8 = last->len > 8u ?
 					  dir_tail8(last->name, last->len) :
@@ -104,17 +107,25 @@ dir_walk_guarded(struct dir_guard *g, const struct qstr *last,
 
 		idx = dir_index_hidden(ix, app, last->hash, last->len, head8,
 				       tail8);
-	} else {
-		idx = DIR_HIT_NONE;
 	}
+	/*
+	 * Branchless mask selection: dir_index_build() always allocates at
+	 * least one slot in mask_ptr/mask_hash, so reading [0] on miss keeps
+	 * hit and miss memory accesses identical.
+	 */
 	hit = (u32)(idx != DIR_HIT_NONE);
-	if (hit) {
-		*mask_bytes = ix->mask_ptr[idx];
-		*mask_hash = ix->mask_hash[idx];
-		// Record that a pool pointer escaped into a VFS walk (blocks pool free on teardown).
-		if (READ_ONCE(g_mask_handed) == 0u)
-			WRITE_ONCE(g_mask_handed, 1u);
+	safe_idx = idx & (0u - hit);
+	mptr = READ_ONCE(ix->mask_ptr[safe_idx]);
+	mhash = READ_ONCE(ix->mask_hash[safe_idx]);
+	{
+		const unsigned long mask = 0ul - (unsigned long)hit;
+
+		*mask_bytes = (const u8 *)(((unsigned long)mptr & mask) |
+					   ((unsigned long)last->name & ~mask));
+		*mask_hash = (mhash & (u32)mask) | (last->hash & ~(u32)mask);
 	}
+	if (unlikely(READ_ONCE(g_mask_handed) == 0u) && hit)
+		WRITE_ONCE(g_mask_handed, 1u);
 	return hit != 0u;
 }
 
@@ -149,8 +160,8 @@ void tosya_dir_walk_qstr(struct inode *dir, struct qstr *last)
 
 	rcu_read_lock();
 	g = dir_guard_find(dir);
-	if (likely(g != NULL) &&
-	    dir_walk_guarded(g, last, &mask_bytes, &mask_hash)) {
+	if (likely(g != NULL)) {
+		(void)dir_walk_guarded(g, last, &mask_bytes, &mask_hash);
 		last->name = mask_bytes;
 		last->hash = mask_hash;
 	}
