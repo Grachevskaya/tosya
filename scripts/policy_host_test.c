@@ -3,6 +3,7 @@
  * scale.
  */
 #include "policy.c"
+#include "policy_build.c"
 #include "tag.c" /* the tag record moved out of policy.c; this test covers both */
 #include <stdio.h>
 
@@ -157,7 +158,7 @@ static void repl_table_check(void)
 		struct uid_hash h = { .bits = (u8)widths[t] };
 		u32 seen[256] = { 0 };
 
-		g_hash = h;
+		g_policy_hash = h;
 		for (i = 0; i < 4096; i++) {
 			const u32 target = POLICY_APP_ID_MIN + i;
 			const u32 bucket = uid_hash_apply(&h, target);
