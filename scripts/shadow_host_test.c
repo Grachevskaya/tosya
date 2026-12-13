@@ -460,7 +460,7 @@ static void scenario_reclaim(void)
 
 	assert(tosya_apk_stream_finish() == 0);
 	assert(g_shadow_n == 0);
-	assert(index_get(tosya_encode_dev(g_sb.s_dev), 100) == NULL);
+	assert(tosya_index_get(tosya_encode_dev(g_sb.s_dev), 100) == NULL);
 
 	// The file coming back is a new inode and a new record, not the freed one.
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);

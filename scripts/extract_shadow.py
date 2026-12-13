@@ -1,31 +1,37 @@
 #!/usr/bin/env python3
-"""Lift the inode shadow block out of src/policy.c for the host test.
+"""Lift the inode shadow + cuckoo index blocks for the host test.
 
-The block is compiled for the kernel only (it needs inodes), so the host test
-needs it as a source of its own. It is extracted rather than copied on purpose: a
-copy would go stale without anything noticing, and this refuses to produce
-anything when the markers or the pieces they are supposed to contain are gone.
+The blocks are compiled for the kernel only (they need inodes), so the host
+test extracts them directly from the shipped sources so a change in one place
+cannot leave a stale copy in the other.
 """
 import pathlib
 import sys
 
 BEGIN = "/* TOSYA_SHADOW_BEGIN"
 END = "/* TOSYA_SHADOW_END */"
-# shadow_owner, shadow_replace, igrab and kstrdup were the older design, where a whole
-# file_operations was replaced and a path was stored beside it. The block only swaps ->open now and
-# keeps numbers, so the pieces it must still contain are these.
+PARTS = ("src/inode_internal.h", "src/inode_index.c", "src/inode_hook.c")
 NEEDED = ("tosya_shadow_open", "shadow_arm(", "shadow_find(", "shadow_drop_id",
           ".owner", "i_count", "tosya_apk_remove")
 
 
+def extract_block(path: pathlib.Path) -> str:
+    src = path.read_text()
+    if BEGIN not in src or END not in src:
+        raise ValueError(f"missing shadow markers in {path.name}")
+    return src.split(BEGIN, 1)[1].split("\n", 1)[1].split(END, 1)[0]
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parents[1]
-    src = (root / "src" / "inode_hook.c").read_text()
-    if BEGIN not in src or END not in src:
-        print("extract_shadow: the markers are gone from src/policy.c",
-              file=sys.stderr)
-        return 1
-    body = src.split(BEGIN, 1)[1].split("\n", 1)[1].split(END, 1)[0]
+    chunks = []
+    for rel in PARTS:
+        try:
+            chunks.append(extract_block(root / rel))
+        except ValueError as err:
+            print(f"extract_shadow: {err}", file=sys.stderr)
+            return 1
+    body = "\n".join(chunks)
     for need in NEEDED:
         if need not in body:
             print(f"extract_shadow: the block has no {need!r}", file=sys.stderr)

@@ -25,54 +25,11 @@
 #include <linux/version.h>
 
 #include "tosya.h"
+#include "inode_internal.h"
 
 // the host test has no inodes to shadow
 #ifndef TOSYA_HOST_TEST
 /* TOSYA_SHADOW_BEGIN: scripts/extract_shadow.py lifts this block into the host test */
-// KAUX_OP_*: the actions a stream record carries
-#include "kaux.h"
-#include <linux/mm.h>
-#include <linux/rcupdate.h>
-
-/*
- * One record, and one table inside it, for one file: a record is never given to
- * another file, because the inode it was made for may still point at that table
- * (nothing is holding the inode, on purpose) and every open through it has to
- * keep finding the operations it was made for. Records are freed at unload and
- * not before.
- *
- * Asked from the open path, declared here so the block carries its own dependencies (the host test
- * lifts it out of this file unchanged).
- */
-bool tosya_tag_pending(void);
-void tosya_tag_name(u32 app);
-
-struct tosya_shadow {
-	const struct file_operations *orig_fops;
-	struct file_operations
-		fops; // the module's copy: ->open is the only difference
-	int (*orig_open)(struct inode *, struct file *);
-	u32 app;
-	/*
-	 * The numbers a helper names this file by, and nothing else: the table is learned from the
-	 * first inode the rule meets, so no path is ever resolved for a push.
-	 */
-	u32 dev;
-	u64 ino;
-	/*
-	 * A record whose file is gone. It stays allocated -- a task may still be holding the pointer it
-	 * read from that inode -- and is reused by the next replacement, so the array is bounded by
-	 * TOSYA_APK_MAX records ever installed, not live ones, and the memory is freed at unload:
-	 * a record is parked for good, because an inode may still be pointing at its table.
-	 */
-	bool parked;
-	/*
-	 * The inode that carried this record has been reclaimed, so nothing points at it any more and
-	 * the next push takes it out of the array. Until then it is parked like any other.
-	 */
-	bool reclaimed;
-	struct rcu_head rcu;
-};
 
 // cp_new_stat() hands userspace this encoding of s_dev; match it by hand.
 u32 tosya_encode_dev(dev_t s_dev)
@@ -83,300 +40,9 @@ u32 tosya_encode_dev(dev_t s_dev)
 	return (minor & 0xffu) | (major << 8) | ((minor & ~0xffu) << 12);
 }
 
-static struct tosya_shadow *g_shadow[TOSYA_APK_MAX]; // installed, in use
-static u32 g_shadow_n;
-
-static DEFINE_MUTEX(g_shadow_lock);
-/*
- * The index the hot paths use: inode creation asks "is this one of ours" for every new inode, so
- * the answer costs the same for a hit and for a miss -- the two buckets a key can be in, and nothing
- * else, because those are the only two places it can be. An insert that finds both taken moves an
- * occupant to its own other bucket for a bounded number of rounds; one that still will not settle
- * means the table was too small, and the build that placed it starts again one bit wider.
- *
- * Nothing is marked and nothing is removed between pushes: a stream ends with a rebuild that keeps
- * only the records still live, so a table never carries the history of what it held, and the table
- * it replaces is handed to RCU rather than kept.
- */
-#define TOSYA_INDEX_MIN_BITS 12u
-#define TOSYA_INDEX_MAX_BITS 21u
-#define TOSYA_INDEX_ROUNDS 8u
-
-struct tosya_index_slot {
-	u32 dev;
-	u64 ino;
-	struct tosya_shadow *s;
-};
-
-/*
- * One table is one object, and it never changes after it is published: the size and the slots are
- * read together by callers that take nothing -- every new inode asks whether it is ours, and that
- * is a hot path. A table that has been replaced stays where it is; nothing is handed back to the
- * allocator while a reader may still be walking it.
- */
-struct tosya_index {
-	u32 bits;
-	u32 used;
-	struct tosya_index_slot *slot;
-	struct rcu_head rcu;
-};
-
-/*
- * Two tables. What a reader sees is published and never written again, so a lookup cannot meet a
- * slot that is halfway through being filled; what a push fills is this side of it, under the lock,
- * and the push hands the finished one over in a single store.
- */
-static struct tosya_index __rcu *g_index;
-static struct tosya_index *g_staging;
-
-// How many slot reads one lookup costs, so a test can hold every lookup to one number.
-#ifdef TOSYA_SHADOW_TEST
-static unsigned long g_index_reads;
-#define INDEX_READ() (g_index_reads++)
-#else
-// Nothing here: the module would be writing one line on the path every new inode walks.
-#define INDEX_READ() \
-	do {         \
-	} while (0)
-#endif
-
-static u64 index_hash(u64 dev, u64 ino)
-{
-	return (u64)dev * 0x9e3779b97f4a7c15ULL ^ (ino + 0x165667b19e3779f9ULL);
-}
-
-// The first candidate bucket.
-static u32 index_bucket(u64 h, u32 bits)
-{
-	return (u32)(h >> (64 - bits));
-}
-
-// The second: the same hash multiplied again, so the two do not move together.
-static u32 index_other(u64 h, u32 bits)
-{
-	return (u32)((h * 0x9e3779b97f4a7c15ULL) >> (64 - bits));
-}
-
-/*
- * One allocation for the table and its slots: the slots are handed to RCU with the table, and a
- * block that is freed as a whole cannot leave half of itself behind.
- */
-static struct tosya_index *index_new(u32 bits)
-{
-	size_t slots = (size_t)(1u << bits) * sizeof(struct tosya_index_slot);
-	struct tosya_index *ix = kvzalloc(sizeof(*ix) + slots, GFP_KERNEL);
-
-	if (ix == NULL)
-		return NULL;
-	ix->bits = bits;
-	ix->slot = (struct tosya_index_slot *)(ix + 1);
-	return ix;
-}
-
-static bool index_insert(struct tosya_index *ix, u32 dev, u64 ino,
-			 struct tosya_shadow *s);
-static void index_rebuild_locked(void);
-static bool index_put(u32 dev, u64 ino, struct tosya_shadow *s);
-
-/*
- * One lookup: the two buckets the key can be in. Nothing returns early, because the cost is what
- * this table is for -- a hit and a miss have to take the same two reads.
- */
-static struct tosya_shadow *index_lookup(struct tosya_index *ix, u32 dev,
-					 u64 ino)
-{
-	u64 h = index_hash(dev, ino);
-	u32 b1 = index_bucket(h, ix->bits);
-	u32 b2 = index_other(h, ix->bits);
-	struct tosya_shadow *found = NULL;
-
-	if (b2 == b1)
-		b2 = b1 ^ 1u;
-	INDEX_READ();
-	if (ix->slot[b1].s != NULL && ix->slot[b1].dev == dev &&
-	    ix->slot[b1].ino == ino)
-		found = ix->slot[b1].s;
-	INDEX_READ();
-	if (ix->slot[b2].s != NULL && ix->slot[b2].dev == dev &&
-	    ix->slot[b2].ino == ino)
-		found = ix->slot[b2].s;
-	return found;
-}
-
-/*
- * Places one key. Both buckets taken moves an occupant to its own other bucket for a bounded number
- * of rounds; false means it could not be placed, which the caller answers by building a wider table
- * from the records its array holds.
- */
-static bool index_insert(struct tosya_index *ix, u32 dev, u64 ino,
-			 struct tosya_shadow *s)
-{
-	struct tosya_index_slot cur = { .dev = dev, .ino = ino, .s = s };
-	u64 h = index_hash(dev, ino);
-	u32 b1, b2, i;
-	u32 round;
-
-	/*
-	 * A key that is already here is replaced, not added again: a file that comes back at the
-	 * same inode number is given a table of its own, and the index has to point at the new one.
-	 */
-	b1 = index_bucket(h, ix->bits);
-	b2 = index_other(h, ix->bits);
-	if (b2 == b1)
-		b2 = b1 ^ 1u;
-	for (i = 0; i < 2; i++) {
-		struct tosya_index_slot *slot = &ix->slot[i ? b2 : b1];
-
-		if (slot->s != NULL && slot->dev == dev && slot->ino == ino) {
-			WRITE_ONCE(slot->s, s);
-			return true;
-		}
-	}
-	for (round = 0; round < TOSYA_INDEX_ROUNDS; round++) {
-		b1 = index_bucket(h, ix->bits);
-		b2 = index_other(h, ix->bits);
-
-		if (b2 == b1)
-			b2 = b1 ^ 1u;
-		if (ix->slot[b1].s == NULL) {
-			ix->slot[b1] = cur;
-			ix->used++;
-			return true;
-		}
-		if (ix->slot[b2].s == NULL) {
-			ix->slot[b2] = cur;
-			ix->used++;
-			return true;
-		}
-		cur = ix->slot[b1];
-		ix->slot[b1].dev = dev;
-		ix->slot[b1].ino = ino;
-		ix->slot[b1].s = s;
-		dev = cur.dev;
-		ino = cur.ino;
-		s = cur.s;
-		h = index_hash(dev, ino);
-	}
-	return false;
-}
-
-/*
- * A fresh table holding what is live, published in one store. The table it replaces is handed to
- * RCU: a reader that took it may still be in it, and nothing is kept past that grace period.
- */
-static void index_rebuild_locked(void)
-{
-	struct tosya_index *old, *ni;
-	u32 bits, i, live = 0;
-
-	old = rcu_dereference_protected(g_index,
-					lockdep_is_held(&g_shadow_lock));
-	for (i = 0; i < g_shadow_n; i++)
-		if (!g_shadow[i]->parked)
-			live++;
-	bits = TOSYA_INDEX_MIN_BITS;
-	while (bits < TOSYA_INDEX_MAX_BITS && (1u << (bits - 1u)) < live * 2u)
-		bits++;
-	// A key cuckoo placement cannot hold means the table was too small: start again one bit wider.
-	for (ni = NULL; ni == NULL && bits <= TOSYA_INDEX_MAX_BITS; bits++) {
-		bool placed = true;
-
-		ni = index_new(bits);
-		if (ni == NULL)
-			return;
-		for (i = 0; i < g_shadow_n && placed; i++) {
-			if (g_shadow[i]->parked)
-				continue;
-			placed = index_insert(ni, g_shadow[i]->dev,
-					      g_shadow[i]->ino, g_shadow[i]);
-		}
-		if (!placed) {
-			kvfree(ni);
-			ni = NULL;
-		}
-	}
-	if (ni == NULL) {
-		pr_warn_once(
-			"tosya: the apk index has no room for every record\n");
-		return;
-	}
-	rcu_assign_pointer(g_index, ni);
-	if (old != NULL)
-		kvfree_rcu(old, rcu);
-	/*
-	 * What a push fills starts empty: a record is in the table a reader sees only once a push has
-	 * put it there, which is what keeps the published one out of a writer's reach.
-	 */
-	kvfree(g_staging);
-	g_staging = NULL;
-}
-
-static struct tosya_shadow *index_get(u32 dev, u64 ino)
-{
-	struct tosya_index *ix;
-	struct tosya_shadow *found = NULL;
-
-	rcu_read_lock();
-	ix = rcu_dereference(g_index);
-	if (ix != NULL)
-		found = index_lookup(ix, dev, ino);
-	/*
-	 * A parked record is one whose file is gone: the table stays, because an inode may still be
-	 * reading through it, but the name is not taken. The test is made here, inside the read
-	 * side, because a record this call returns can be freed the moment it returns.
-	 */
-	if (found != NULL && READ_ONCE(found->parked))
-		found = NULL;
-	rcu_read_unlock();
-	return found;
-}
-
-// The table a push fills, one bit wider, refilled from the live records the array holds. Staging is
-// read only under the lock, so the table it replaces goes straight back to the allocator.
-static bool index_put_wider(void)
-{
-	u32 bits;
-
-	for (bits = g_staging->bits + 1u; bits <= TOSYA_INDEX_MAX_BITS;
-	     bits++) {
-		struct tosya_index *ni = index_new(bits);
-		bool placed = true;
-		u32 i;
-
-		if (ni == NULL)
-			return false;
-		for (i = 0; i < g_shadow_n && placed; i++) {
-			if (g_shadow[i]->parked)
-				continue;
-			placed = index_insert(ni, g_shadow[i]->dev,
-					      g_shadow[i]->ino, g_shadow[i]);
-		}
-		if (placed) {
-			kvfree(g_staging);
-			g_staging = ni;
-			return true;
-		}
-		kvfree(ni);
-	}
-	pr_warn_once("tosya: the apk index has no room for every record\n");
-	return false;
-}
-
-static bool index_put(u32 dev, u64 ino, struct tosya_shadow *s)
-{
-	struct tosya_index *ix = g_staging;
-
-	if (ix == NULL) {
-		ix = index_new(TOSYA_INDEX_MIN_BITS);
-		if (ix == NULL)
-			return false;
-		g_staging = ix;
-	}
-	if (index_insert(ix, dev, ino, s))
-		return true;
-	// What this push fills had no room left: grow it and refill from the records the array holds.
-	return index_put_wider();
-}
+struct tosya_shadow *g_shadow[TOSYA_APK_MAX]; // installed, in use
+u32 g_shadow_n;
+DEFINE_MUTEX(g_shadow_lock);
 
 static int tosya_shadow_open(struct inode *inode, struct file *file)
 {
@@ -415,7 +81,7 @@ static int tosya_shadow_open(struct inode *inode, struct file *file)
 // One table per file, told apart by the numbers a helper can name it by.
 static struct tosya_shadow *shadow_find(u32 dev, u64 ino)
 {
-	return index_get(dev, ino);
+	return tosya_index_get(dev, ino);
 }
 
 /*
@@ -426,9 +92,9 @@ static struct tosya_shadow *shadow_find_locked(u32 dev, u64 ino)
 {
 	struct tosya_shadow *s = shadow_find(dev, ino);
 
-	if (s != NULL || g_staging == NULL)
+	if (s != NULL)
 		return s;
-	s = index_lookup(g_staging, dev, ino);
+	s = tosya_index_get_staging(dev, ino);
 	return (s != NULL && !s->parked) ? s : NULL;
 }
 
@@ -487,7 +153,7 @@ static int shadow_arm(u32 dev, u64 ino, u32 uid)
 	 * it would be reported as named while the kernel matches nothing by it. Take it back
 	 * out here, so the table and the index say the same thing.
 	 */
-	if (!index_put(s->dev, s->ino, s)) {
+	if (!tosya_index_put(s->dev, s->ino, s)) {
 		g_shadow_n--;
 		kfree(s);
 		return -ENOSPC;
@@ -560,8 +226,8 @@ static bool shadow_apply(struct inode *inode, bool locked)
 	if (!S_ISREG(inode->i_mode))
 		return false;
 	dev = tosya_encode_dev(inode->i_sb->s_dev);
-	s = index_get(dev, inode->i_ino);
-	if (s == NULL && READ_ONCE(g_staging) != NULL) {
+	s = tosya_index_get(dev, inode->i_ino);
+	if (s == NULL && tosya_index_has_staging()) {
 		/*
 		 * A record this push has armed is not published yet: the table a reader sees only gets
 		 * it when the push ends. The lock is taken for that case alone, so the path every new
@@ -792,7 +458,7 @@ u32 tosya_apk_stream_finish(void)
 	 * The one moment the table is rebuilt: what the stream left out is left out here too, so a
 	 * table never carries the history of what it held and the lookup stays two buckets. The table it replaces goes to RCU.
 	 */
-	index_rebuild_locked();
+	tosya_index_rebuild_locked();
 	/*
 	 * The records whose inode is gone leave here: the table that pointed at them was just
 	 * replaced, so what is left is the grace period, and it is the same one the old table waits
@@ -827,7 +493,7 @@ u32 tosya_apk_stream_finish(void)
  * its table, which holds a reference on THIS_MODULE (the owner set in the copy), and module_exit
  * runs only with that count at zero.
  */
-void tosya_apk_remove(void)
+void __nocfi tosya_apk_remove(void)
 {
 	u32 i, unresolved = 0;
 
@@ -864,18 +530,7 @@ void tosya_apk_remove(void)
 		g_shadow[i] = NULL;
 	}
 	g_shadow_n = 0;
-	{
-		struct tosya_index *ix = rcu_dereference_protected(
-			g_index, lockdep_is_held(&g_shadow_lock));
-
-		rcu_assign_pointer(g_index, NULL);
-		// A reader may still be in it: the table goes after the grace period, not before.
-		synchronize_rcu();
-		kvfree(ix);
-		// The side a push fills is not published and nothing reads it: it goes with the lock held.
-		kvfree(g_staging);
-		g_staging = NULL;
-	}
+	tosya_index_free_locked();
 	mutex_unlock(&g_shadow_lock);
 }
 /* TOSYA_SHADOW_END */
