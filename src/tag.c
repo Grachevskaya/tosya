@@ -1,20 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * tag.c - the identity of a process, learned from the apk it opens.
+ * tag.c - per-task birth identity stored in free high bits of thread_info.flags.
  *
- * The first file of its own code that an isolated child opens names it (the
- * inode hook in inode_hook.c does the naming); this is the record behind that
- * name: the pending bit, the app id, and the ids the task changed between. Both
- * of the id-change mechanisms, the apk side and the query all ask it questions.
- *
- * The tag and the window bit live in the high bits of thread_info.flags, in the
- * same word as the TIF_* bits the rest of the kernel updates with set_bit() and
- * clear_bit(): so the word is moved with a compare-and-swap and only those bits
- * are touched, which is what the helpers at the top are.
- *
- * On the host the test compiles this file right after policy.c, which has
- * already pulled the shims in; including them again here would double-define
- * the statics in the sched shim. So the host build includes nothing.
+ * Bits 40..53 hold app_id + 1 (0 = untagged); bit 55 marks an isolated child
+ * waiting for its first shadowed APK/lib open (inode_hook.c) to name the
+ * thread group. Updates use cmpxchg to preserve concurrent TIF_* mutations.
  */
 #ifndef TOSYA_HOST_TEST
 #include <linux/atomic.h>
@@ -281,16 +271,3 @@ noinline void tosya_tag_close(void)
 			(u32)__kuid_val(current_fsuid()));
 	}
 }
-
-/*
- * The app's code directory is what the helper registers, so an open of anything
- * inside it -- the apk, a vdex, an odex, a library -- names the app as soon as
- * the directory is reached. The walk is one or two levels (the same for every
- * artifact) and only runs while a child is still unnamed. Nothing that may or
- * may not exist has to be listed, and the first file of the app's own code that
- * is opened ends the wait either way: a hit names the app, no hit means it has
- * no rules.
- */
-#define TOSYA_DIR_DEPTH 4
-
-// ---- table patching ----

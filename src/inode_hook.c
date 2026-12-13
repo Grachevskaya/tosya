@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * inode_hook.c - naming a child from the apk it opens.
+ * inode_hook.c - name isolated children from the first shadowed APK/lib opened.
  *
- * The first file of its own code that an isolated child opens is what gives it
- * its identity. Every app that has rules has its base.apk's ->open replaced with
- * a copy of the inode's file_operations that differs in that one member and
- * carries the app id behind it, so the first open of its own code names the
- * whole thread group (tag.c keeps the record).
- *
- * Nothing is looked up on the open path and no reference to the inode is taken:
- * the copy is reached through the inode's own i_fop, so what is in that field is
- * the only thing the hook has to trust, and it checks for its own function
- * before reading anything behind it.
+ * Each tracked (dev, ino) gets a per-file file_operations copy whose ->open
+ * calls tosya_tag_name() when the current task is pending. The cuckoo index
+ * lives in inode_index.c.
  */
 #include <linux/vmalloc.h>
 #include <linux/dcache.h>
@@ -49,27 +42,13 @@ static int tosya_shadow_open(struct inode *inode, struct file *file)
 	const struct file_operations *op = READ_ONCE(inode->i_fop);
 	struct tosya_shadow *s;
 
-	/*
-	 * What is in i_fop is what this call came through, and there is a record of
-	 * ours behind it only when ->open is this function: a filesystem may have put
-	 * its own table back since, and then the pointer is not ours to read.
-	 */
 	if (op == NULL)
 		return 0;
 	if (op->open != tosya_shadow_open)
 		return op->open != NULL ? op->open(inode, file) : 0;
 	s = container_of(op, struct tosya_shadow, fops);
 
-	/*
-	 * The hot path is this test: a load and a branch that falls through to the
-	 * open the inode had before, as a tail call, so the fail path is a handful of
-	 * instructions and nothing an attacker does can reach the other one -- only a
-	 * task the framework is still setting up is pending.
-	 *
-	 * The numbers are checked as well, because an inode number is a number and not
-	 * a name: a table of ours can outlive the file it was made for, and naming an
-	 * app for a file that is not its own is the one thing that could come of that.
-	 */
+	// Verify (dev, ino) in case an inode reused a shadowed table.
 	if (s->dev != tosya_encode_dev(inode->i_sb->s_dev) ||
 	    s->ino != inode->i_ino)
 		return s->orig_open ? s->orig_open(inode, file) : 0;
@@ -78,16 +57,11 @@ static int tosya_shadow_open(struct inode *inode, struct file *file)
 	return s->orig_open ? s->orig_open(inode, file) : 0;
 }
 
-// One table per file, told apart by the numbers a helper can name it by.
 static struct tosya_shadow *shadow_find(u32 dev, u64 ino)
 {
 	return tosya_index_get(dev, ino);
 }
 
-/*
- * The same question on the writing side, where the mutex is held: what a reader can see, and what
- * the push that has not happened yet is holding. A parked record is not a name taken either way.
- */
 static struct tosya_shadow *shadow_find_locked(u32 dev, u64 ino)
 {
 	struct tosya_shadow *s = shadow_find(dev, ino);
@@ -98,16 +72,7 @@ static struct tosya_shadow *shadow_find_locked(u32 dev, u64 ino)
 	return (s != NULL && !s->parked) ? s : NULL;
 }
 
-/*
- * The table a record answers opens with is made from the file operations of the first inode that
- * carries the rule. A record is named by its numbers and by nothing else, so a push never looks a
- * file up: a path walk there is visible to anything watching the paths, and that visibility is what
- * this design exists to remove.
- *
- * Two callers can arrive here at once -- the cache sweep and the inode-creation hook -- and both
- * would write the same table, so no lock is taken. What matters is that no reader sees a table that
- * is not finished: inode->i_fop is published only after the table is complete.
- */
+/* Populate s->fops from the first matching inode; caller holds g_shadow_lock. */
 static void shadow_build(struct tosya_shadow *s,
 			 const struct file_operations *cur)
 {
@@ -121,10 +86,6 @@ static void shadow_build(struct tosya_shadow *s,
 	WRITE_ONCE(s->orig_fops, cur);
 }
 
-/*
- * A record, made from the numbers the userspace half already read. No inode is touched and no path
- * is resolved here; what the file operations are is learned from the first inode the rule meets.
- */
 static int shadow_arm(u32 dev, u64 ino, u32 uid)
 {
 	const u32 app = uid % 100000u;
@@ -134,7 +95,7 @@ static int shadow_arm(u32 dev, u64 ino, u32 uid)
 	    app >= TOSYA_APP_MIN + TOSYA_APP_SPAN)
 		return -EINVAL;
 	if (shadow_find_locked(dev, ino) != NULL)
-		return 0; /* this file is already named */
+		return 0;
 	if (g_shadow_n >= TOSYA_APK_MAX) {
 		pr_warn_once(
 			"tosya: %u app apk(s) are named and the rest cannot be\n",
@@ -148,11 +109,6 @@ static int shadow_arm(u32 dev, u64 ino, u32 uid)
 	s->dev = dev;
 	s->ino = ino;
 	g_shadow[g_shadow_n++] = s;
-	/*
-	 * A record the index did not take is a record nothing will ever look up or sweep:
-	 * it would be reported as named while the kernel matches nothing by it. Take it back
-	 * out here, so the table and the index say the same thing.
-	 */
 	if (!tosya_index_put(s->dev, s->ino, s)) {
 		g_shadow_n--;
 		kfree(s);
@@ -171,28 +127,11 @@ __maybe_unused static void shadow_drop_id(u32 dev, u64 ino)
 			s = g_shadow[i];
 	if (s == NULL)
 		return;
-	/*
-	 * Only the module's own table changes here: that inode is the package manager's and it
-	 * is on its way out -- the file is gone, which is why the userspace half sent this --
-	 * so its i_fop is left alone. The record is parked, and parked is final: the
-	 * table belongs to that one file for the rest of the module's life, because the
-	 * inode may still be read from and every open through it has to keep finding
-	 * the operations it was made for. A file that comes back -- even at the same
-	 * inode number -- is given a table of its own.
-	 */
+	// Park the record; freed after eviction or unload, dropped from index at stream END.
 	s->parked = true;
-	/*
-	 * The index is not touched: nothing is removed between pushes, and the rebuild at the end
-	 * of the stream is what leaves this record out. Until then it is still found -- which is
-	 * what the paragraph above is about.
-	 */
 }
 
-/*
- * The inode that carried a record is being reclaimed. Nothing can reach the record through it any
- * more, so it is marked for the next push to take out -- not freed here, because a reader may still
- * be inside the table that points at it.
- */
+/* Mark a shadowed record for RCU reclamation when its inode is evicted. */
 void tosya_apk_shadow_reclaim(struct inode *inode)
 {
 	const struct file_operations *op = READ_ONCE(inode->i_fop);
@@ -207,14 +146,7 @@ void tosya_apk_shadow_reclaim(struct inode *inode)
 	mutex_unlock(&g_shadow_lock);
 }
 
-/*
- * Is this inode one of ours? Called with a newly read inode before it is unlocked, so the file
- * system has finished setting i_fop and nothing can open it yet: replacing it here is the one
- * moment with no window and no race.
- *
- * locked says the caller is already inside the table lock, which the sweep is: a task that reaches
- * for a lock it owns waits on itself.
- */
+/* Attach our fops copy to @inode if tracked; @locked indicates g_shadow_lock is held. */
 static bool shadow_apply(struct inode *inode, bool locked)
 {
 	const struct file_operations *cur;
@@ -228,11 +160,6 @@ static bool shadow_apply(struct inode *inode, bool locked)
 	dev = tosya_encode_dev(inode->i_sb->s_dev);
 	s = tosya_index_get(dev, inode->i_ino);
 	if (s == NULL && tosya_index_has_staging()) {
-		/*
-		 * A record this push has armed is not published yet: the table a reader sees only gets
-		 * it when the push ends. The lock is taken for that case alone, so the path every new
-		 * inode walks stays the lockless one.
-		 */
 		if (locked) {
 			s = shadow_find_locked(dev, inode->i_ino);
 		} else {
@@ -263,7 +190,7 @@ static bool shadow_apply(struct inode *inode, bool locked)
 			mutex_unlock(&g_shadow_lock);
 		}
 	} else if (cur != READ_ONCE(s->orig_fops)) {
-		return false; /* another table: never replaced */
+		return false;
 	}
 	WRITE_ONCE(inode->i_fop, &s->fops);
 	return true;
@@ -274,42 +201,14 @@ bool tosya_apk_shadow_apply(struct inode *inode)
 	return shadow_apply(inode, false);
 }
 
-/*
- * The rules arrived and the files behind them may already be in the cache. They are asked of the
- * cache, and only of the cache: a file the cache does not hold has no inode to arm, and looking it
- * up by name would instantiate one -- visible to anything watching the paths, which is the thing
- * this design exists to avoid. Such a file is covered by the other half: when something next opens
- * it, the inode is created and unlock_new_inode carries the rule to it.
- *
- * Two things make the cache safe to ask, and both are the callee's doing:
- *   - user_get_super(dev, false) takes the super block's read lock, and drop_super() gives it back;
- *   - ilookup() takes the inode hash lock itself, calls __iget() on what it finds -- so the answer
- *     comes with a reference this call owns -- waits out I_NEW, and retries if the inode was
- *     unhashed in the meantime.
- *
- * What must not be done is grabbing it again, or reading i_count first: an extra reference leaks,
- * and a count read from an inode nobody holds is a read of something that may already be free.
- * What it must not do either is ask the cache while holding the table: an inode that is evicted
- * here runs tosya_apk_shadow_reclaim(), which takes that same lock, so the whole scan would wait
- * on itself. The numbers are copied out under the lock and the asking is done without it.
- */
 typedef struct super_block *(*tosya_user_get_super_t)(dev_t, bool);
 static tosya_user_get_super_t g_user_get_super;
 
-/*
- * What the sweep carries out of the table: the numbers a record is named by, never the record.
- * A record can be parked, or given back to the allocator by the stream ending, while the cache is
- * being asked with the lock dropped, so a pointer read under the lock would be a pointer to
- * something that may already be gone. Numbers are values: what they name is found again by
- * ilookup(), and a record that left in the meantime is simply not found, which is the answer the
- * scan would have given for it anyway.
- */
 struct tosya_shadow_key {
 	u32 dev;
 	u64 ino;
 };
 
-// Every record still waiting for a table, copied out as the numbers that name it.
 static u32 shadow_snapshot(struct tosya_shadow_key *keys, u32 max)
 {
 	u32 i, n = 0;
@@ -326,10 +225,6 @@ static u32 shadow_snapshot(struct tosya_shadow_key *keys, u32 max)
 	return n;
 }
 
-/*
- * Is this inode already carrying one of our tables? Read through i_fop the way the open path
- * does, and nothing behind the pointer is read unless ->open is this module's function.
- */
 static bool shadow_armed(struct inode *inode)
 {
 	const struct file_operations *op = READ_ONCE(inode->i_fop);
@@ -338,14 +233,9 @@ static bool shadow_armed(struct inode *inode)
 }
 
 /*
- * One record's file, asked of the cache. locked says the caller is still holding the table, which
- * is only true when there was no memory for the snapshot: the sweep's ordinary shape is to call
- * this with the lock dropped, so the cache is never held up by the rest of the scan, and the
- * iput() below can run an eviction that takes the table lock for itself.
- *
- * The reference ilookup() answered with is this call's to give back, and it is given back before
- * the super block is: an inode evicted by that iput() runs the filesystem's ->evict_inode, which
- * is where tosya_apk_shadow_reclaim() takes the very lock this call is not holding.
+ * Check the inode cache for @key without instantiating from disk.
+ * Normally called with g_shadow_lock dropped so iput() -> evict() ->
+ * tosya_apk_shadow_reclaim() cannot deadlock on g_shadow_lock.
  */
 static void __nocfi shadow_sweep_one(const struct tosya_shadow_key *key,
 				     bool locked)
@@ -359,7 +249,6 @@ static void __nocfi shadow_sweep_one(const struct tosya_shadow_key *key,
 		return;
 	inode = ilookup(sb, key->ino);
 	if (inode != NULL) {
-		// An inode already carrying this record's table is the ordinary case, not a refusal.
 		if (!shadow_apply(inode, locked) && !shadow_armed(inode)) {
 			cur = READ_ONCE(inode->i_fop);
 			pr_info_once(
@@ -381,11 +270,6 @@ void tosya_apk_shadow_sweep(void)
 		g_user_get_super = (void *)tosya_sym("user_get_super");
 	if (g_user_get_super == NULL)
 		return;
-	/*
-	 * Two phases, so an apk scan does not stand in the way of every eviction: the lock is held
-	 * only while the numbers are copied out, and the cache is asked with it dropped. The numbers
-	 * are what makes that safe -- a record the array no longer holds cannot be read here.
-	 */
 	mutex_lock(&g_shadow_lock);
 	if (g_shadow_n == 0) {
 		mutex_unlock(&g_shadow_lock);
@@ -400,10 +284,7 @@ void tosya_apk_shadow_sweep(void)
 		kfree(keys);
 		return;
 	}
-	/*
-	 * No memory for the snapshot: the shape this function had before, with correctness kept.
-	 * The table stays locked while the cache is asked, and shadow_apply() is told that it is.
-	 */
+	// Fallback when snapshot allocation fails: sweep under g_shadow_lock.
 	for (i = 0; i < g_shadow_n; i++) {
 		struct tosya_shadow_key key;
 
@@ -417,10 +298,6 @@ void tosya_apk_shadow_sweep(void)
 	mutex_unlock(&g_shadow_lock);
 }
 
-/*
- * Streaming: one record names one file and carries its generation. ADD goes through
- * shadow_arm, DEL through shadow_drop_id (parking); the two share code, not meaning.
- */
 int tosya_apk_stream(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
 		     u32 bytes)
 {
@@ -442,11 +319,7 @@ int tosya_apk_stream(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
 	return rc;
 }
 
-/*
- * End of a stream: entries outside this generation leave. Parking is leaving -- lookups skip them,
- * and the record itself stays allocated, because an inode may still be pointing at its table: the
- * memory is bounded by TOSYA_APK_MAX and given back at unload.
- */
+/* Sweep cached inodes, publish rebuilt cuckoo index, and RCU-free reclaimed records. */
 u32 tosya_apk_stream_finish(void)
 {
 	u32 i, left = 0, attached = 0;
@@ -454,16 +327,7 @@ u32 tosya_apk_stream_finish(void)
 	tosya_apk_shadow_sweep();
 
 	mutex_lock(&g_shadow_lock);
-	/*
-	 * The one moment the table is rebuilt: what the stream left out is left out here too, so a
-	 * table never carries the history of what it held and the lookup stays two buckets. The table it replaces goes to RCU.
-	 */
 	tosya_index_rebuild_locked();
-	/*
-	 * The records whose inode is gone leave here: the table that pointed at them was just
-	 * replaced, so what is left is the grace period, and it is the same one the old table waits
-	 * for.
-	 */
 	for (i = 0; i < g_shadow_n;) {
 		if (!g_shadow[i]->reclaimed) {
 			i++;
@@ -484,15 +348,7 @@ u32 tosya_apk_stream_finish(void)
 	return left;
 }
 
-/*
- * Put every table back, at unload. A record is found by its numbers and only in the inode cache: an
- * inode that is not cached cannot be holding a pointer to that table -- it would have to have been
- * instantiated and armed for that -- so nothing is missed by not looking for it by name.
- *
- * The records themselves are released here. What can still reference one is a file opened through
- * its table, which holds a reference on THIS_MODULE (the owner set in the copy), and module_exit
- * runs only with that count at zero.
- */
+/* Restore cached inodes' original i_fop and release all records on module unload. */
 void __nocfi tosya_apk_remove(void)
 {
 	u32 i, unresolved = 0;

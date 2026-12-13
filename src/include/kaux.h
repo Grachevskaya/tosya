@@ -1,28 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * kaux.h - the wire format of the netlink family the userspace half talks to.
+ * kaux.h - generic netlink wire format shared between tosya.ko and userspace.
  *
- * The module (src/netlink.c) and the userspace half both include this file, so the two
- * ends of the protocol cannot drift apart.
+ *   KAUX_CMD_PING     -> ACK
+ *   KAUX_CMD_BEGIN    blob = struct kaux_begin (POLICY / APKS / TOKEN / NAMES)
+ *   KAUX_CMD_BATCH    blob = struct kaux_batch + self-delimited records
+ *   KAUX_CMD_END      optional blob = struct kaux_end (commits staged set / rebuilds index)
+ *   KAUX_CMD_STATUS   -> reply: KAUX_ATTR_STATUS = struct kaux_status (164 bytes)
+ *   KAUX_CMD_REFRESH  re-scan protected parent directories
  *
- * This is a streaming protocol, and only the changes travel. A rule set has no
- * ceiling -- every apk, every extracted native library, and every drop the
- * module's ledger computes on a package change -- and staging a whole set in the
- * kernel is what would put one there:
- *
- *   KAUX_CMD_PING    -> ACK                    nothing, alive and version
- *   KAUX_CMD_BEGIN   blob = struct kaux_begin  what the stream is about
- *   KAUX_CMD_BATCH   blob = struct kaux_batch, then its records
- *   KAUX_CMD_END     blob = nothing            this stream is finished
- *   KAUX_CMD_STATUS  -> reply: KAUX_ATTR_STATUS = struct kaux_status
- *
- * A record is applied as it arrives and nothing else happens at the end: the set is
- * exactly what was added and not removed. Drops are records of their own, not an
- * absence -- the module keeps the ledger and says what to remove, so the kernel never
- * has to diff anything and a stream that stops halfway stops.
- *
- * Everything is little endian and a multiple of four bytes long, so the
- * structures below are the wire image as they stand, with no packing.
+ * Little-endian, 4-byte aligned, no packing.
  */
 #ifndef TOSYA_KAUX_H
 #define TOSYA_KAUX_H
@@ -126,53 +113,28 @@ struct kaux_name_rec {
 /* What the module is doing, for the userspace half to show a user. Fixed size, so a
  * mismatch between the two ends is a checked error and not a misread. */
 struct kaux_status {
-	unsigned int magic; // KAUX_STATUS_MAGIC, so a wrong blob is not read
+	unsigned int magic; // KAUX_STATUS_MAGIC
 	unsigned int size; // sizeof(struct kaux_status)
 	unsigned int version; // KAUX_FAMILY_VERSION
-	// KAUX_F_* below: which of the three registrations are in place
-	unsigned int flags;
-	unsigned int native; // entries hooked in sys_call_table
+	unsigned int flags; // KAUX_F_*
+	unsigned int native; // legacy wire field (0 for callsite hooks)
 	unsigned int native_expected;
-	unsigned int compat; // entries hooked in compat_sys_call_table
+	unsigned int compat; // legacy wire field (0 for callsite hooks)
 	unsigned int compat_expected;
-	/*
-	 * The apk side, which is the other half of what the module does: the
-	 * base.apk of every app that has rules has its open replaced, and a child
-	 * is named from the one it opens. inodes is how many are held right now --
-	 * it drops when an app is removed -- offered is what the last stream
-	 * carried, and failed is how many of those could not be put in place.
-	 */
 	unsigned int apk_inodes;
 	unsigned int apk_offered;
-	unsigned int apk_failed; // of the last apply
-	unsigned int apk_failed_total; // since the module was loaded
-	int last_error; // the most recent failure, 0 when there is none
-	unsigned int apk_updates; // how many times a stream was ended
-	/*
-	 * The directory guard: how many parent directories have ->lookup replaced, how many names
-	 * the last set carried, and how many of its records the kernel refused.
-	 */
+	unsigned int apk_failed; // last apply
+	unsigned int apk_failed_total; // since load
+	int last_error;
+	unsigned int apk_updates;
 	unsigned int hidden_names;
 	unsigned int hidden_guards;
 	unsigned int hidden_failed;
-	/*
-	 * The geometry this module was built for. The userspace half reads the
-	 * running kernel's config (/proc/config.gz, which GKI ships) and compares: a device
-	 * whose VA size differs puts the fixmap slot somewhere else, which the
-	 * patcher proves before it writes, but a user is better served by a line
-	 * that says so than by a hook that quietly is not there.
-	 */
-	unsigned int va_bits;
-	unsigned int page_shift;
+	unsigned int va_bits; // build-time CONFIG_ARM64_VA_BITS
+	unsigned int page_shift; // build-time PAGE_SHIFT
 	char uid_tier[32];
 	char setuid_tier[32];
-	// The name both halves use, four little endian words.
 	unsigned int token[4];
-	/*
-	 * Monotonic counters of completed policy and hidden-name streams, so
-	 * userspace can tell an empty-but-synced kernel apart from a freshly
-	 * loaded module instead of guessing from hidden_guards.
-	 */
 	unsigned int policy_updates;
 	unsigned int names_updates;
 };

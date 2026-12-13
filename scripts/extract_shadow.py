@@ -12,7 +12,7 @@ BEGIN = "/* TOSYA_SHADOW_BEGIN"
 END = "/* TOSYA_SHADOW_END */"
 PARTS = ("src/inode_internal.h", "src/inode_index.c", "src/inode_hook.c")
 NEEDED = ("tosya_shadow_open", "shadow_arm(", "shadow_find(", "shadow_drop_id",
-          ".owner", "i_count", "tosya_apk_remove")
+          ".owner", "tosya_apk_remove")
 
 
 def extract_block(path: pathlib.Path) -> str:

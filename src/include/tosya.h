@@ -16,13 +16,8 @@ static inline bool tosya_name_char(u8 c)
 }
 
 /*
- * A package name, by the platform's own rule and in its own order
- * (FrameworkParsingPackageUtils.validateName): a segment starts with a letter, and digits and '_'
- * only follow once one has been seen; '.' ends a segment and the next one starts over, so it too
- * has to be followed by a letter. Anything else is not a package name -- '-' included.
- *
- * The same predicate decides what the table stores and what the userspace half is allowed to hand
- * over: a name that fails it is never silently kept on one side only.
+ * Android package name validation (FrameworkParsingPackageUtils.validateName):
+ * each '.'-delimited segment starts with a letter; digits and '_' follow.
  */
 static inline bool tosya_package_name_ok(const u8 *name, u32 len)
 {
@@ -46,184 +41,90 @@ static inline bool tosya_package_name_ok(const u8 *name, u32 len)
 		}
 		return false;
 	}
-	/* Only the characters are judged here, in the platform's own order. Whether a separator is
-	 * required and how long a name may be are the callers' rules, the same way they are there. */
 	return true;
 }
 
-// more than the host test's largest policy carries
 #define POLICY_MAX_PAIRS 65536
 
 /*
- * Two tables. The target table is read on every query and is indexed like the
- * kernel's own uidhash (8 bucket pointers per line), with the masks of a whole
- * line read either way; the caller table is matched by uid and its cost may
- * differ between callers. A target's mask is a bitmap over dense hider ids, so
- * a target can be hidden from any subset of the policy's callers and the caller
- * count is limited only by POLICY_MAX_CALLERS. A line holds POLICY_WAY target slots and
- * POLICY_CLINE_WAY caller slots.
+ * Two-table UID hiding layout: target slots mirror the kernel's uidhash lines
+ * (POLICY_WAY slots per 64-byte line, probing up to POLICY_PROBE_MAX lines)
+ * with interned caller bitmasks; callers are indexed densely by app id.
  */
 #define POLICY_WAY 8
-/* How many lines one target may be placed after its own. Probing across lines rather
- * than across the slots of a single line is what keeps the table small: the line count
- * then follows the number of targets instead of the worst collision on one line, which
- * is what needed 32768 lines (2 MB) for 24000 targets where 4096 (256 KB) do. */
 #define POLICY_PROBE_MAX 4
-// caller slots per 64-byte line
 #define POLICY_CLINE_WAY 8
 #define POLICY_MIN_LINES 16
-// 8 slots a line, so this covers ~260k targets
 #define POLICY_MAX_LINES 32768
 #define POLICY_MAX_CALLERS 4096
 #define POLICY_REPL_BITS 12
 /*
- * The first uid a hidden target may be replaced with. Two properties matter, and the
- * second is about what a caller can measure: the value has to hash into the same
- * uidhash bucket as the target, so the syscalls that go through find_user() walk the
- * chain they would for the target itself, and it has to be a value the kernel rejects
- * as cheaply as any ordinary uid that does not exist. The window is low for the second
- * one: on a device, getpriority(PRIO_USER, x) costs about 10 ns more to answer for
- * x = 0x40000000 than for x = 10500, and that difference is exactly the timing signal
- * between "hidden" and "no such uid" that uidbench measures. 40001..44096 (the window
- * is POLICY_REPL_MAX wide) is not inside any uid range Android hands out: apps are
- * 10000..19999 per user, sdk sandbox processes 20000..29999, private compute core
- * processes 30000..39999 and isolated children 90000..98999, while 40000..49999 carries
- * only gids (AID_EXT_CACHE_GID_*). So make_replace() can take its candidate
- * arithmetically for the hash the kernel uses (make_replace() in policy.c) and never has
- * to ask the kernel whether one is free.
+ * Replacement UID window [40001..44096]: outside Android app/sandbox/PCC/
+ * isolated UID ranges, chosen arithmetically to hash into the target's own
+ * uidhash bucket.
  */
 #define POLICY_REPL_BASE 40001u
 #define POLICY_REPL_MAX (1u << POLICY_REPL_BITS)
 #define POLICY_ID_NONE 0xffffffffu
-// app uids: 10000 + appid + user * 100000
 #define POLICY_APP_ID_MIN 10000u
 #define POLICY_APP_ID_SPAN 10000u
-// slot flag: "hide from any caller"
 #define POLICY_WILD_FLAG (1u << 15)
 
-/*
- * The uid hash is not hardcoded here on purpose: policy.c reads the formula the
- * running kernel uses back from find_user() at policy-apply time.
- */
-
-struct uid_pair { // 8 bytes: POLICY_WAY of them fill one cache line
+struct uid_pair { // 8 bytes; POLICY_WAY fill one cache line
 	u32 target;
 	u16 repl_k;
-	/* Which of the interned caller masks this slot uses. The same set of callers
-	 * hides target after target, so the mask a slot needs is shared rather than
-	 * stored per slot; zero is the empty mask. */
-	u16 mask_id;
+	u16 mask_id; // index into interned caller mask pool; 0 = empty
 };
 
 int policy_apply(const u32 *pairs, u32 npairs);
 
-/*
- * Diagnostics sit behind a static key: when it is off the branch is patched to
- * a NOP, so a release build carries none of it. The module parameter turns it
- * on at load and the work item below turns it off again, so a diagnostic run
- * pays for itself only while it is running.
- */
+/* Diagnostics jump label; patched to NOP when disabled. */
 extern struct static_key_false tosya_debug_key;
 #define TOSYA_DEBUG_ON() static_branch_unlikely(&tosya_debug_key)
 void tosya_debug_init(bool on);
 
-// 0 = not hidden; otherwise the same-bucket replacement uid
-// Explicit identity: the self-check in policy_apply() and the host test.
 u32 policy_lookup_as(uid_t caller, uid_t target);
 
 /*
- * Identity tag: the app id a process was born with, kept in the free high bits
- * of thread_info.flags (bits 40..55, zero = untagged). It is written at the two
- * moments an identity is created - zygote handing an app uid to a fresh
- * process, and app_zygote handing an isolated uid to one - and never rewritten
- * or cleared afterwards, while fork copies it, so an isolated or app_zygote
- * child keeps answering as the app it came from. That is what makes the caller
- * identity unforgeable: setuid() can no longer pick which hiding rules apply.
- * Only the app id is stored, because the policy is keyed by app id anyway.
- *
- * The name a task carries sits in bits 40..53: an app id is below 10000, so
- * fourteen bits hold one plus its offset. The window bit is above that field,
- * not inside it -- a tag with the top bit set would read back as "still
- * waiting" and the task would be renamed on every file it opened.
+ * Birth identity tag in free high bits of thread_info.flags:
+ *   bits 40..53: app_id + 1 (0 = untagged)
+ *   bit 55:      pending isolated child awaiting first APK/lib open
+ * Written once at credential birth and inherited across fork.
  */
 #define TOSYA_TAG_SHIFT 40
 #define TOSYA_TAG_MASK 0x3fffUL
 #define TOSYA_APP_MIN POLICY_APP_ID_MIN
 #define TOSYA_APP_SPAN POLICY_APP_ID_SPAN
-/*
- * The uids the framework hands out that stand for an app, per user: apps
- * 10000..19999, sdk sandbox processes 20000..29999 and private compute core
- * processes 30000..39999. The app a process belongs to is the id inside the uid
- * taken modulo the app span, which is the same number for all three -- the
- * sandbox and pcc uids are their app's plus one or two spans (Process.java
- * FIRST_SDK_SANDBOX_UID / FIRST_PCC_UID, and PccIdSettingMap: pccUid = appId +
- * 20000). So one range covers them all and one modulo maps them all.
- */
+// Per-user app domains: 10000..19999 app, 20000..29999 sandbox, 30000..39999 pcc.
 #define TOSYA_DOMAIN_END 40000u
-// app_zygote children are 90000-98999 too
 #define TOSYA_ISOLATED_START 90000u
-
-/*
- * Isolated children are marked before they can be named: the flag sits above
- * the identity inside the same field so the hot path tests it with a single
- * AND, without shifting the field out first (an app id plus one never reaches
- * bit 55).
- */
 #define TOSYA_TAG_PENDING (1UL << 55)
 
-/*
- * App apks whose open is replaced. 10000 was one user's app-id range, and that is no longer the
- * whole set: every extracted native library is an entry too (its open is what names a native
- * isolated child), and a real device carries a few thousand of those. 65536 holds both with room.
- */
+// Max tracked APK and extracted native-library shadow records.
 #define TOSYA_APK_MAX 65536
 
-/*
- * The data directories a package is not supposed to have (dir_hook.c). The parents
- * whose ->lookup is replaced are recorded for the life of the module; the hidden
- * names arrive as a set, keyed by the app id the caller was born with.
- */
-#define TOSYA_DIR_MAX 1024u // protected parent directories
-#define TOSYA_HIDDEN_MAX 8192u // names in one set
-#define TOSYA_NAME_MAX 255u // a package name is shorter than this
+#define TOSYA_DIR_MAX 1024u
+#define TOSYA_HIDDEN_MAX 8192u
+#define TOSYA_NAME_MAX 255u
 int tosya_dir_init(void);
 void tosya_dir_exit(void);
 void tosya_dir_refresh(void);
 void tosya_dir_names_reset(void);
 int tosya_dir_name_add(u32 op, u32 caller, const u8 *name, u32 len);
 int tosya_dir_names_apply(void);
-/* Lay the published set out again with the uid names the current pairs imply. */
 int tosya_dir_names_reapply(void);
-/* The 128-bit secret a token stream carries (netlink.c). The synthetic names a
- * hidden lookup asks the filesystem about are derived from it and never leave
- * kernel memory: this only hands it to the directory side. */
 void tosya_token_get(u32 out[4]);
 struct qstr;
-/*
- * The one preparation a walk makes: probe the published set the fixed number of
- * times, then report the hit, the entry's stored mask bytes and the entry's
- * precomputed hash(M). The hook selects them, or the original bytes and hash,
- * with conditional selects. The length is not touched: the stored mask has the
- * name's length.
- */
 void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
 struct dentry;
+/* Look up (parent, last) in the per-parent perfect table; sets mask_bytes/mask_hash on hit. */
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash);
 u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
 
-/*
- * Streaming upload entry points (used by netlink.c): one record lands one file, gen is
- * the generation of this upload. finish parks every entry outside that generation and
- * returns how many stayed.
- */
 struct inode;
-// Matching a token costs its length, not the size of the list. Returns the matched length.
-// cp_new_stat()'s encoding, shared by everything that names a file by its numbers.
 u32 tosya_encode_dev(dev_t s_dev);
-
-// The sockets whose holder is the task that starts apps, given at runtime.
 
 bool tosya_apk_shadow_apply(struct inode *inode);
 void tosya_apk_shadow_reclaim(struct inode *inode);
@@ -240,11 +141,7 @@ struct pt_regs;
 
 #include <linux/rcupdate.h>
 
-/*
- * What the query reads before it decides: the caller's own entry in the snapshot that is published
- * right now, and whether that snapshot carries a wildcard (a pair whose caller has no rules of its
- * own). Both live inside the snapshot, so a query still reads one consistent whole.
- */
+/* First member of struct policy so the inlined fast path reads both from g_pol. */
 struct policy_hot {
 	const u16 *cid;
 	u32 wild;
@@ -252,15 +149,12 @@ struct policy_hot {
 
 struct policy;
 
-/* The published snapshot. struct policy_hot is its first member, so the inlined half can read the
- * two words it needs out of the same pointer the walk uses: one swap, one consistent whole. */
 extern struct policy *g_pol __rcu;
 
 /* Requires an RCU-pinned policy snapshot; cid must be read from that same snapshot. */
 u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot, u32 cid);
 void policy_tagless_note(void);
 
-// App id to hider id, shared by both halves so there is one implementation of it.
 static __always_inline u32 policy_cid_hot(const struct policy_hot *hot, u32 app)
 {
 	const u32 id = (app < TOSYA_APP_SPAN) ? hot->cid[app] : 0xffffu;
@@ -268,24 +162,13 @@ static __always_inline u32 policy_cid_hot(const struct policy_hot *hot, u32 app)
 	return (id != 0xffffu) ? id : POLICY_ID_NONE;
 }
 
-/*
- * The caller tag: the app id + 1 in the upper bits of thread_info->flags, or 0 when the process was
- * never tagged. Four instructions and no branches, so the inlined half of the query reads it directly
- * instead of paying a call for it.
- */
 static __always_inline u32 tosya_tag_app(void)
 {
 	return (u32)((task_thread_info(current)->flags >> TOSYA_TAG_SHIFT) &
 		     TOSYA_TAG_MASK);
 }
 
-/*
- * The half of the query that every hooked wrapper runs. A caller with no rules of its own is answered
- * here, inside the wrapper: that is what a hooked syscall costs for everyone who is not being lied to.
- * The walk for the callers that have rules is out of line. What is read on the way out is the caller's
- * identity and the policy, never the answer, so a target that is hidden and one that was never
- * configured leave through the same instructions with one register different.
- */
+/* Fast-path UID hiding check; callers with rules continue in policy_lookup_slow(). */
 static __always_inline u32 policy_query(uid_t target)
 {
 	const u32 tag_app = tosya_tag_app();

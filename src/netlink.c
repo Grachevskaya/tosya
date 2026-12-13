@@ -27,9 +27,7 @@
 
 // The stream in progress: its kind, whether one is open, and the policy so far.
 static DEFINE_MUTEX(g_stream_lock);
-/* Applying a stream resolves paths and touches inodes, which can sleep: the
- * stream lock is not the one to hold across it, or the next batch of the next
- * upload waits on it. */
+/* Serializes sleepable END apply/refresh work outside g_stream_lock. */
 static DEFINE_MUTEX(g_apply_lock);
 static u32 g_token[4]; /* the name both halves use, as it arrived */
 static bool g_token_changed;
