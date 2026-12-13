@@ -2,10 +2,9 @@
 /*
  * policy_build.c - cold-path policy table builder and snapshot publisher.
  *
- * Sorts (caller, target) pairs, detects the kernel's uidhash formula from
- * find_user(), interns distinct caller masks, lays out target slots into
- * uidhash-mirrored or own-hash cache lines, and publishes the immutable
- * snapshot via policy_publish().
+ * Sorts (caller, target) pairs, interns distinct caller masks, lays out target
+ * slots into uidhash-mirrored or own-hash cache lines, and publishes the
+ * immutable snapshot via policy_publish().
  */
 #ifndef TOSYA_HOST_TEST
 #include <linux/errno.h>
@@ -14,7 +13,6 @@
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
-#include <linux/user.h>
 #include <linux/vmalloc.h>
 #endif
 
@@ -29,7 +27,7 @@ struct layout {
 	struct uid_pair *tgt;
 	u64 *masks;
 	u16 *cid;
-	u32 nlines, shift, nmask_words, ntargets, nmasks, mirror, probe;
+	u32 nlines, nmask_words, ntargets, nmasks, probe;
 };
 
 /*
@@ -54,51 +52,6 @@ static int pair_compare(const void *left, const void *right)
 static void sort_pairs(struct apply_pair *a, u32 n)
 {
 	sort(a, n, sizeof(*a), pair_compare, NULL);
-}
-
-static u32 uid_hash_apply(const struct uid_hash *h, u32 uid)
-{
-	return ((uid >> h->bits) + uid) & ((1u << h->bits) - 1);
-}
-
-static bool uid_hash_bits_ok(u32 bits)
-{
-	return bits == 3 || bits == 7 || bits == 8;
-}
-
-/*
- * Scan find_user() for Clang's __uidhashfn emission:
- *   add wA, wN, wN, lsr #BITS      (Rn == Rm, shift = LSR)
- */
-static bool detect_uid_hash(struct uid_hash *out)
-{
-	const u32 *code = (const u32 *)find_user;
-	u32 i;
-
-	for (i = 0; i + 4 < 128; i++) {
-		u32 w0 = READ_ONCE(code[i]);
-
-		if ((w0 & 0xFFE00000u) == 0x0B400000u &&
-		    ((w0 >> 5) & 0x1Fu) == ((w0 >> 16) & 0x1Fu)) {
-			u32 bits = (w0 >> 10) & 0x3Fu;
-
-			if (uid_hash_bits_ok(bits)) {
-				out->bits = (u8)bits;
-				return true;
-			}
-		}
-	}
-
-	return false;
-}
-
-static u32 make_replace(u32 target)
-{
-	const u32 bucket = uid_hash_apply(&g_policy_hash, target);
-	const u32 h = (POLICY_REPL_BASE >> g_policy_hash.bits) + 1u;
-
-	return (h << g_policy_hash.bits) +
-	       ((bucket - h) & ((1u << g_policy_hash.bits) - 1u));
 }
 
 static int build_hiders(struct apply_pair *p, u32 n, u32 *hid, u32 *seen)
@@ -152,7 +105,7 @@ static u32 probe_for(u32 maxdist)
 }
 
 static bool trial_fit(const struct apply_pair *p, u32 n, u8 *used, u32 nlines,
-		      u32 shift, u32 mirror, u32 *maxdist)
+		      u32 *maxdist)
 {
 	u32 i, dist = 0;
 
@@ -163,8 +116,7 @@ static bool trial_fit(const struct apply_pair *p, u32 n, u8 *used, u32 nlines,
 		if (i && p[i - 1].target == t)
 			continue;
 		{
-			u32 unit = policy_index_mode(t, mirror, shift) &
-				   (nlines - 1);
+			u32 unit = policy_line(t, nlines);
 			u32 sub = policy_subslot(t);
 
 			for (k = 0; k < POLICY_PROBE_MAX; k++) {
@@ -223,8 +175,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	u64 *scratch;
 	u32 *mhash;
 	u8 *used;
-	u32 i, j, k, nlines, shift, mirror, nt = 0, maxdist = 0, hsize,
-					    npool = 1;
+	u32 i, j, k, nlines, nt = 0, maxdist = 0, hsize, npool = 1;
 	size_t last = 0;
 
 	_Static_assert(POLICY_WAY <= 8, "one byte of slots per line");
@@ -251,20 +202,10 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 		return -1;
 	used = g_used;
 	for (;;) {
-		u32 dist_own = 0, dist_mine = 0;
-		bool fit_own, fit_mine;
+		u32 dist = 0;
 
-		shift = 32 - ilog2(nlines);
-		fit_own = trial_fit(p, n, used, nlines, shift, 1, &dist_own);
-		fit_mine = trial_fit(p, n, used, nlines, shift, 0, &dist_mine);
-		if (fit_own || fit_mine) {
-			mirror = fit_own && (!fit_mine ||
-					     probe_for(dist_own) <=
-						     probe_for(dist_mine)) ?
-					 1 :
-					 0;
+		if (trial_fit(p, n, used, nlines, &dist))
 			break;
-		}
 		if (nlines >= POLICY_MAX_LINES) {
 			pr_warn("tosya: policy fits no line layout\n");
 			return -1;
@@ -315,9 +256,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 		t = p[i].target;
 		c = p[i].caller;
 		if (i == 0 || p[i - 1].target != t) {
-			u32 unit = policy_index_mode(t, mirror, shift) &
-				   (nlines - 1),
-			    placed = 0;
+			u32 unit = policy_line(t, nlines), placed = 0;
 			u32 sub = policy_subslot(t);
 
 			for (k = 0; k < POLICY_PROBE_MAX; k++) {
@@ -327,10 +266,6 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 
 				if (!s->target) {
 					s->target = t;
-					s->repl_k =
-						(make_replace(t) -
-						 POLICY_REPL_BASE) &
-						((1u << POLICY_REPL_BITS) - 1);
 					last = (size_t)line * POLICY_WAY + sub;
 					if (k > maxdist)
 						maxdist = k;
@@ -345,7 +280,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 
 		app = c % 100000u;
 		if (app == 0) {
-			tgt[last].repl_k |= POLICY_WILD_FLAG;
+			tgt[last].flags |= POLICY_WILD_FLAG;
 			continue;
 		}
 		if (app >= POLICY_APP_ID_MIN &&
@@ -360,8 +295,6 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	l->masks = masks;
 	l->nmasks = npool;
 	l->nlines = nlines;
-	l->shift = shift;
-	l->mirror = mirror;
 	l->ntargets = nt;
 	l->probe = probe_for(maxdist);
 	return 0;
@@ -424,15 +357,6 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		goto out;
 	}
 
-	{
-		struct uid_hash h;
-
-		if (detect_uid_hash(&h))
-			g_policy_hash = h;
-		pr_info("tosya: uid hash __uidhashfn, bits=%u\n",
-			g_policy_hash.bits);
-	}
-
 	sort_pairs(tmp, n);
 
 	nh = build_hiders(tmp, n, hid, seen);
@@ -461,11 +385,9 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		np->cid = l.cid;
 		np->nprobe = l.probe;
 		np->nlines = l.nlines;
-		np->shift = l.shift;
 		np->nmask_words = l.nmask_words;
 		np->npairs = n;
 		np->ncallers = nh > 0 ? (u32)nh : 0;
-		np->mirror = l.mirror;
 		np->wild = wild;
 		l.tgt = NULL;
 		l.masks = NULL;
@@ -507,9 +429,9 @@ out:
 		return rc;
 	}
 
-	pr_info("tosya: injected %u pair(s), %u caller(s), %u line(s), %u mask word(s) in %u mask(s), probe %u, %s layout\n",
+	pr_info("tosya: injected %u pair(s), %u caller(s), %u line(s), %u mask word(s) in %u mask(s), probe %u\n",
 		npairs, np->ncallers, np->nlines, np->nmask_words, l.nmasks,
-		np->nprobe, np->mirror ? "uid-hash" : "own-hash");
+		np->nprobe);
 	return 0;
 }
 

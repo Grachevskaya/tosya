@@ -149,40 +149,31 @@ static void check_tag_path(void)
 	fake_current.thread_info.flags = 0;
 }
 
-static void repl_table_check(void)
+static void mask_bit_check(void)
 {
-	static const u32 widths[] = { 3, 7, 8 };
+	static const u32 widths[] = { 3, 7, 8, 12 };
 	u32 i, t, bad = 0;
 
 	for (t = 0; t < sizeof(widths) / sizeof(widths[0]); t++) {
-		struct uid_hash h = { .bits = (u8)widths[t] };
-		u32 seen[256] = { 0 };
+		const u32 bits = widths[t];
 
-		g_policy_hash = h;
 		for (i = 0; i < 4096; i++) {
 			const u32 target = POLICY_APP_ID_MIN + i;
-			const u32 bucket = uid_hash_apply(&h, target);
-			const u32 r = make_replace(target);
+			const u32 masked = target | POLICY_UID_MASK_BIT;
 
-			seen[bucket]++;
-			if (r < POLICY_REPL_BASE ||
-			    r >= POLICY_REPL_BASE + POLICY_REPL_MAX)
+			if (masked == target || masked == 0xffffffffu)
 				bad++;
-			else if (uid_hash_apply(&h, r) != bucket)
+			else if (policy_bucket(masked, bits) !=
+				 policy_bucket(target, bits))
 				bad++;
 		}
-		for (i = 0; i < (1u << widths[t]); i++)
-			if (!seen[i]) { /* a bucket nothing lands in cannot be checked */
-				bad++;
-				break;
-			}
 	}
 
 	if (bad) {
-		fprintf(stderr, "repl: %u bad entr(ies)\n", bad);
+		fprintf(stderr, "mask_bit: %u bad entr(ies)\n", bad);
 		g_fail = 1;
 	}
-	printf("%-22s %s\n", "repl: window+bucket", bad ? "FAIL" : "PASS");
+	printf("%-22s %s\n", "mask_bit: all buckets", bad ? "FAIL" : "PASS");
 }
 
 int main(void)
@@ -246,7 +237,7 @@ int main(void)
 	check_sweep("two users", huge, hw * 2, hugec, 0, 30000, 30000);
 
 	check_tag_path();
-	repl_table_check();
+	mask_bit_check();
 
 	printf("%s\n", g_fail ? "FAIL" : "PASS");
 	return g_fail;

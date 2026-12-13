@@ -37,13 +37,10 @@ struct policy g_policy_empty = {
 	.cid = dummy_cid,
 	.nprobe = POLICY_WAY,
 	.nlines = POLICY_MIN_LINES,
-	.shift = 32 - 4,
 	.nmask_words = 1,
-	.mirror = 0,
 };
 
 struct policy *g_pol __rcu = &g_policy_empty;
-struct uid_hash g_policy_hash = { .bits = 7 };
 
 static void policy_release(struct policy *p)
 {
@@ -90,24 +87,19 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 {
 	const struct policy *p = (const struct policy *)hot;
 	u32 t = (u32)target;
-	u32 repl = 0, hit = 0, wild = 0, rk = 0, k, unit, sub, eq, bit, h;
+	u32 hit = 0, wild = 0, k, unit, sub, eq, bit, h;
 	const struct uid_pair *sl;
 
-	h = policy_bucket(t, g_policy_hash.bits);
+	h = policy_target_hash(t);
 	sub = h & (POLICY_WAY - 1);
-	if (likely(p->mirror))
-		unit = h >> 3;
-	else
-		unit = policy_index_own(t, p->shift);
+	unit = (h >> 3) & (p->nlines - 1);
 
 	sl = &p->tgt[(size_t)unit * POLICY_WAY + sub];
 	if (p->nprobe == 1) {
 		eq = (sl->target == t);
 		bit = mask_bit(mask_pool_for(p, sl->mask_id), cid);
 		hit = eq & bit & (cid != POLICY_ID_NONE);
-		wild = eq & ((u32)sl->repl_k >> 15);
-		rk = eq ? ((u32)sl->repl_k & ((1u << POLICY_REPL_BITS) - 1)) :
-			  0;
+		wild = eq & ((u32)sl->flags >> 15);
 	} else if (likely(p->nmask_words == 1)) {
 		for (k = 0; k < p->nprobe; k++) {
 			const u32 line = (unit + k) & (p->nlines - 1);
@@ -116,10 +108,7 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 			eq = (sl->target == t);
 			bit = mask_bit(&p->mask_pool[sl->mask_id], cid);
 			hit |= eq & bit & (cid != POLICY_ID_NONE);
-			wild |= eq & ((u32)sl->repl_k >> 15);
-			rk |= eq ? ((u32)sl->repl_k &
-				    ((1u << POLICY_REPL_BITS) - 1)) :
-				   0;
+			wild |= eq & ((u32)sl->flags >> 15);
 		}
 	} else {
 		for (k = 0; k < p->nprobe; k++) {
@@ -131,16 +120,12 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 						     p->nmask_words],
 				       cid);
 			hit |= eq & bit & (cid != POLICY_ID_NONE);
-			wild |= eq & ((u32)sl->repl_k >> 15);
-			rk |= eq ? ((u32)sl->repl_k &
-				    ((1u << POLICY_REPL_BITS) - 1)) :
-				   0;
+			wild |= eq & ((u32)sl->flags >> 15);
 		}
 	}
 
-	repl = (u32)tosya_select((u64)(POLICY_REPL_BASE + rk), (u64)0,
+	return (u32)tosya_select((u64)(t | POLICY_UID_MASK_BIT), (u64)0,
 				 hit | wild);
-	return repl;
 }
 
 static noinline void tosya_close_pending(void)

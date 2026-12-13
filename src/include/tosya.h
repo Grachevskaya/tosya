@@ -57,14 +57,14 @@ static inline bool tosya_package_name_ok(const u8 *name, u32 len)
 #define POLICY_MIN_LINES 16
 #define POLICY_MAX_LINES 32768
 #define POLICY_MAX_CALLERS 4096
-#define POLICY_REPL_BITS 12
 /*
- * Replacement UID window [40001..44096]: outside Android app/sandbox/PCC/
- * isolated UID ranges, chosen arithmetically to hash into the target's own
- * uidhash bucket.
+ * High bit OR'd into a hidden UID inside find_user(): bit 30 sits above
+ * 2 * UIDHASH_BITS for every Linux UIDHASH_BITS (<= 15), so
+ * __uidhashfn(uid | POLICY_UID_MASK_BIT) == __uidhashfn(uid) without a
+ * replacement pool or runtime uidhash probing, while never matching a real UID
+ * or INVALID_UID (-1).
  */
-#define POLICY_REPL_BASE 40001u
-#define POLICY_REPL_MAX (1u << POLICY_REPL_BITS)
+#define POLICY_UID_MASK_BIT (1u << 30)
 #define POLICY_ID_NONE 0xffffffffu
 #define POLICY_APP_ID_MIN 10000u
 #define POLICY_APP_ID_SPAN 10000u
@@ -72,7 +72,7 @@ static inline bool tosya_package_name_ok(const u8 *name, u32 len)
 
 struct uid_pair { // 8 bytes; POLICY_WAY fill one cache line
 	u32 target;
-	u16 repl_k;
+	u16 flags; // POLICY_WILD_FLAG
 	u16 mask_id; // index into interned caller mask pool; 0 = empty
 };
 
