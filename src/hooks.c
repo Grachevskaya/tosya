@@ -253,7 +253,8 @@ tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
 	const struct inode_operations *iop = dir ? READ_ONCE(dir->i_op) : NULL;
 
 	if (unlikely(iop >= &g_dir_iop[0] &&
-		     iop < &g_dir_iop[READ_ONCE(g_dir_fs)]))
+		     iop < &g_dir_iop[READ_ONCE(g_dir_fs)] &&
+		     tosya_tag_app() != 0u))
 		tosya_dir_walk_qstr(dir,
 				    (struct qstr *)((u8 *)nd + g_nd_last_off));
 	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
@@ -263,7 +264,8 @@ __attribute__((hot)) static noinline void __nocfi
 tosya_unlock_inode_hook(struct inode *inode)
 {
 	((inode_fn)g_hooks[HOOK_UNLOCK_NEW_INODE].orig)(inode);
-	if (unlikely(S_ISREG(inode->i_mode) && READ_ONCE(g_shadow_n) != 0))
+	if (unlikely(S_ISREG(inode->i_mode) &&
+		     tosya_shadow_dev_match(inode->i_sb->s_dev)))
 		tosya_apk_shadow_apply(inode);
 }
 

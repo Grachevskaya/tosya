@@ -28,16 +28,11 @@ struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
 const struct inode_operations *g_dir_iop_orig[TOSYA_DIR_MAX];
 struct super_block *g_dir_iop_sb[TOSYA_DIR_MAX];
 u32 g_dir_fs;
-struct dir_guard_slot {
-	struct inode *inode;
-	struct dir_guard *g;
-};
-
 #define DIR_GUARD_HT_SIZE (TOSYA_DIR_MAX * 2u)
 #define DIR_GUARD_HT_MASK (DIR_GUARD_HT_SIZE - 1u)
 
 struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
-static struct dir_guard_slot g_dir_guard_ht[DIR_GUARD_HT_SIZE];
+static struct dir_guard *g_dir_guard_ht[DIR_GUARD_HT_SIZE];
 u32 g_dir_guards;
 // Module ref taken on first guard because inode_operations has no owner field.
 bool g_dir_pinned;
@@ -71,11 +66,11 @@ static inline struct dir_guard *dir_guard_find(struct inode *dir)
 	u32 pos = dir_guard_hash(dir);
 
 	for (;;) {
-		struct dir_guard *g = smp_load_acquire(&g_dir_guard_ht[pos].g);
+		struct dir_guard *g = READ_ONCE(g_dir_guard_ht[pos]);
 
 		if (g == NULL)
 			return NULL;
-		if (READ_ONCE(g_dir_guard_ht[pos].inode) == dir)
+		if (g->inode == dir)
 			return g;
 		pos = (pos + 1u) & DIR_GUARD_HT_MASK;
 	}
@@ -86,18 +81,15 @@ static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
 				   unsigned int flags);
 
 static __attribute__((always_inline)) inline bool
-dir_walk_guarded(struct dir_guard *g, const struct qstr *last,
+dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 		 const u8 **mask_bytes, u32 *mask_hash)
 {
 	const struct dir_index *ix;
 	const u8 *mptr;
-	u32 app, idx, hit, safe_idx, mhash;
+	u32 idx, hit, safe_idx, mhash;
 
-	app = dir_caller_app();
-	if (app == POLICY_ID_NONE)
-		return false;
 	ix = rcu_dereference(g->idx);
-	if (unlikely(ix == NULL))
+	if (unlikely(ix == NULL) || !test_bit(app, ix->callers))
 		return false;
 	{
 		const u64 head8 = dir_head8(last->name, last->len);
@@ -110,13 +102,13 @@ dir_walk_guarded(struct dir_guard *g, const struct qstr *last,
 	}
 	/*
 	 * Branchless mask selection: dir_index_build() always allocates at
-	 * least one slot in mask_ptr/mask_hash, so reading [0] on miss keeps
-	 * hit and miss memory accesses identical.
+	 * least one slot in ix->mask, so reading [0] on miss keeps hit and
+	 * miss memory accesses identical.
 	 */
 	hit = (u32)(idx != DIR_HIT_NONE);
 	safe_idx = idx & (0u - hit);
-	mptr = READ_ONCE(ix->mask_ptr[safe_idx]);
-	mhash = READ_ONCE(ix->mask_hash[safe_idx]);
+	mptr = READ_ONCE(ix->mask[safe_idx].ptr);
+	mhash = READ_ONCE(ix->mask[safe_idx].hash);
 	{
 		const unsigned long mask = 0ul - (unsigned long)hit;
 
@@ -138,12 +130,16 @@ dir_walk_guarded(struct dir_guard *g, const struct qstr *last,
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash)
 {
+	const u32 app = dir_caller_app();
 	struct dir_guard *g;
 	bool hit;
 
+	if (app == POLICY_ID_NONE)
+		return false;
 	rcu_read_lock();
 	g = dir_guard_of(d_backing_inode(parent));
-	hit = g != NULL && dir_walk_guarded(g, last, mask_bytes, mask_hash);
+	hit = g != NULL &&
+	      dir_walk_guarded(g, app, last, mask_bytes, mask_hash);
 	rcu_read_unlock();
 	return hit;
 }
@@ -154,14 +150,17 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
  */
 void tosya_dir_walk_qstr(struct inode *dir, struct qstr *last)
 {
+	const u32 app = dir_caller_app();
 	const u8 *mask_bytes = last->name;
 	u32 mask_hash = last->hash;
 	struct dir_guard *g;
 
+	if (unlikely(app == POLICY_ID_NONE))
+		return;
 	rcu_read_lock();
 	g = dir_guard_find(dir);
 	if (likely(g != NULL)) {
-		(void)dir_walk_guarded(g, last, &mask_bytes, &mask_hash);
+		(void)dir_walk_guarded(g, app, last, &mask_bytes, &mask_hash);
 		last->name = mask_bytes;
 		last->hash = mask_hash;
 	}
@@ -325,10 +324,9 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	{
 		u32 pos = dir_guard_hash(g->inode);
 
-		while (g_dir_guard_ht[pos].g != NULL)
+		while (g_dir_guard_ht[pos] != NULL)
 			pos = (pos + 1u) & DIR_GUARD_HT_MASK;
-		WRITE_ONCE(g_dir_guard_ht[pos].inode, g->inode);
-		smp_store_release(&g_dir_guard_ht[pos].g, g);
+		smp_store_release(&g_dir_guard_ht[pos], g);
 	}
 	smp_store_release(&g_dir_guards, n + 1u);
 	WRITE_ONCE(inode->i_op, iop);
@@ -589,10 +587,8 @@ void dir_guard_remove_all(void)
 		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == g->iop)
 			WRITE_ONCE(g->inode->i_op, g->orig);
 	}
-	for (i = 0; i < DIR_GUARD_HT_SIZE; i++) {
-		WRITE_ONCE(g_dir_guard_ht[i].g, NULL);
-		WRITE_ONCE(g_dir_guard_ht[i].inode, NULL);
-	}
+	for (i = 0; i < DIR_GUARD_HT_SIZE; i++)
+		WRITE_ONCE(g_dir_guard_ht[i], NULL);
 	old = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, NULL);

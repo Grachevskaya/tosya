@@ -48,9 +48,9 @@ static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
 
 	if (v == 0u)
 		return DIR_MASK_SLOT_MISS;
-	if (ix->mask_hash[e] != hash || ix->mask_len[e] != len ||
-	    dir_head8(ix->mask_ptr[e], len) != head8 ||
-	    dir_tail8(ix->mask_ptr[e], len) != tail8)
+	if (ix->mask[e].hash != hash || ix->mask_len[e] != len ||
+	    dir_head8(ix->mask[e].ptr, len) != head8 ||
+	    dir_tail8(ix->mask[e].ptr, len) != tail8)
 		return DIR_MASK_SLOT_MISS;
 	return e;
 }
@@ -137,7 +137,7 @@ static void dir_mask_slot_fill(struct dir_index *ix)
 	memset(ix->mask_slot, 0,
 	       (size_t)(ix->mask_pos_mask + 1u) * sizeof(u32));
 	for (i = 0; i < ix->nent; i++) {
-		const u32 pos = ix->mask_hash[i] & ix->mask_pos_mask;
+		const u32 pos = ix->mask[i].hash & ix->mask_pos_mask;
 
 		if (ix->mask_slot[pos] == 0u)
 			ix->mask_slot[pos] = i + 1u;
@@ -208,9 +208,9 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 					       ix->name_hash[i], e->len,
 					       dir_head8(name, e->len),
 					       dir_tail8(name, e->len));
-		ix->mask_hash[i] = dir_vfs_hash(parent, mask, e->len);
-		ix->mask_ptr[i] = mask;
-		key = dir_key_make(set->key0, set->key1, ix->mask_hash[i],
+		ix->mask[i].hash = dir_vfs_hash(parent, mask, e->len);
+		ix->mask[i].ptr = mask;
+		key = dir_key_make(set->key0, set->key1, ix->mask[i].hash,
 				   e->len, dir_head8(mask, e->len),
 				   dir_tail8(mask, e->len));
 		key.w1 ^= DIR_KEY_MASK_BIT;
@@ -347,7 +347,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 	const u32 npairs = dir_pair_count(set);
 	const u32 entries = nent != 0u ? nent : 1u;
 	const size_t keys = (size_t)entries * sizeof(struct dir_key);
-	const size_t ptrs = (size_t)entries * sizeof(const u8 *);
+	const size_t masks = (size_t)entries * sizeof(struct dir_mask_val);
 	const size_t hashes = (size_t)entries * sizeof(u32);
 	u32 bits;
 
@@ -377,8 +377,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		total += DIR_CALLERS_BYTES + 8u;
 		total += disp + 8u;
 		total += keys + 8u;
-		total += ptrs + 8u;
-		total += hashes + 8u;
+		total += masks + 8u;
 		total += hashes + 8u;
 		total += hashes + 8u;
 		ix = kvzalloc(total, GFP_KERNEL);
@@ -395,13 +394,11 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		p = DIR_ALIGN(p + disp);
 		ix->name_key = (struct dir_key *)p;
 		p = DIR_ALIGN(p + keys);
-		ix->mask_ptr = (const u8 **)p;
-		p = DIR_ALIGN(p + ptrs);
+		ix->mask = (struct dir_mask_val *)p;
+		p = DIR_ALIGN(p + masks);
 		ix->mask_len = (u32 *)p;
 		p = DIR_ALIGN(p + hashes);
 		ix->name_hash = (u32 *)p;
-		p = DIR_ALIGN(p + hashes);
-		ix->mask_hash = (u32 *)p;
 		ix->key0 = set->key0;
 		ix->key1 = set->key1;
 		ix->nent = nent;

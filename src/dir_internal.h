@@ -56,6 +56,12 @@ struct dir_slot {
 	u32 pad;
 };
 
+struct dir_mask_val {
+	const u8 *ptr; // pointer into module-lifetime mask pool
+	u32 hash; // full_name_hash(parent, mask)
+	u32 pad;
+};
+
 /*
  * Per-parent perfect hash index of the published set (single RCU allocation).
  * Keyed by the VFS salted full_name_hash(parent, name) so fast-path queries
@@ -80,10 +86,9 @@ struct dir_index {
 	unsigned long *callers; // [BITS_TO_LONGS(TOSYA_APP_SPAN)]
 	u32 *disp; // [1 << bucket_bits]
 	struct dir_key *name_key; // [nent]
-	const u8 **mask_ptr; // [nent] pointers into module-lifetime mask pool
+	struct dir_mask_val *mask; // [nent] stored mask pointer + hash(M)
 	u32 *mask_len; // [nent]
 	u32 *name_hash; // [nent] full_name_hash(parent, name)
-	u32 *mask_hash; // [nent] full_name_hash(parent, mask)
 	struct rcu_head rcu;
 };
 

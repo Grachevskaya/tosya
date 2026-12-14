@@ -35,7 +35,25 @@ u32 tosya_encode_dev(dev_t s_dev)
 
 struct tosya_shadow *g_shadow[TOSYA_APK_MAX]; // installed, in use
 u32 g_shadow_n;
+dev_t g_shadow_devs[TOSYA_SHADOW_DEV_MAX];
+u32 g_shadow_dev_n;
 DEFINE_MUTEX(g_shadow_lock);
+
+static void shadow_dev_add(u32 enc_dev)
+{
+	const dev_t kdev = new_decode_dev(enc_dev);
+	u32 i, n = g_shadow_dev_n;
+
+	if (n > TOSYA_SHADOW_DEV_MAX)
+		return;
+	for (i = 0; i < n; i++)
+		if (g_shadow_devs[i] == kdev)
+			return;
+	if (n < TOSYA_SHADOW_DEV_MAX)
+		WRITE_ONCE(g_shadow_devs[n], kdev);
+	smp_wmb();
+	WRITE_ONCE(g_shadow_dev_n, n + 1u);
+}
 
 int tosya_shadow_open(struct inode *inode, struct file *file)
 {
@@ -108,6 +126,7 @@ static int shadow_arm(u32 dev, u64 ino, u32 uid)
 	s->app = app - TOSYA_APP_MIN;
 	s->dev = dev;
 	s->ino = ino;
+	shadow_dev_add(dev);
 	g_shadow[g_shadow_n++] = s;
 	if (!tosya_index_put(s->dev, s->ino, s)) {
 		g_shadow_n--;
@@ -381,6 +400,7 @@ void __nocfi tosya_apk_remove(void)
 		g_shadow[i] = NULL;
 	}
 	g_shadow_n = 0;
+	WRITE_ONCE(g_shadow_dev_n, 0);
 	tosya_index_free_locked();
 	mutex_unlock(&g_shadow_lock);
 }

@@ -123,8 +123,27 @@ struct inode;
 struct file;
 u32 tosya_encode_dev(dev_t s_dev);
 
+#define TOSYA_SHADOW_DEV_MAX 4u
 extern u32 g_shadow_n;
+extern dev_t g_shadow_devs[TOSYA_SHADOW_DEV_MAX];
+extern u32 g_shadow_dev_n;
 int tosya_shadow_open(struct inode *inode, struct file *file);
+
+static __always_inline bool tosya_shadow_dev_match(dev_t s_dev)
+{
+	const u32 n = smp_load_acquire(&g_shadow_dev_n);
+	u32 i;
+
+	if (likely(n == 0u))
+		return false;
+	if (likely(n <= TOSYA_SHADOW_DEV_MAX)) {
+		for (i = 0; i < n; i++)
+			if (READ_ONCE(g_shadow_devs[i]) == s_dev)
+				return true;
+		return false;
+	}
+	return true;
+}
 bool tosya_apk_shadow_apply(struct inode *inode);
 void tosya_apk_shadow_reclaim(struct inode *inode);
 void tosya_apk_shadow_sweep(void);

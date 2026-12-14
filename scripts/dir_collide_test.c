@@ -1105,8 +1105,8 @@ static void scenario_wide_key(void)
 	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head,
 			       tail ^ 1u) == DIR_HIT_NONE,
 	      "the same hash, len and head8 but another tail8 is not the entry");
-	mask = ix->mask_ptr[ent];
-	mhash = ix->mask_hash[ent];
+	mask = ix->mask[ent].ptr;
+	mhash = ix->mask[ent].hash;
 	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len),
 			     dir_tail8(mask, len)) == ent,
 	      "the cold path's four values select the mask entry");
@@ -1558,9 +1558,9 @@ static void scenario_mask_table(void)
 	CHECK(apply() == 0, "the set applied");
 	ix = g_dir_guard[0]->idx;
 	for (i = 0; i < ix->nent; i++) {
-		const u8 *m = ix->mask_ptr[i];
+		const u8 *m = ix->mask[i].ptr;
 		const u32 ml = ix->mask_len[i];
-		u32 got = dir_index_mask(ix, ix->mask_hash[i], ml,
+		u32 got = dir_index_mask(ix, ix->mask[i].hash, ml,
 					 dir_head8(m, ml), dir_tail8(m, ml));
 
 		if (got != DIR_HIT_NONE)
@@ -1568,17 +1568,17 @@ static void scenario_mask_table(void)
 	}
 	printf("csv,masks,nent=%u,found=%d,mask_hash_is_vfs_hash_of_mask=%d\n",
 	       ix->nent, hits,
-	       ix->mask_hash[0] ==
-		       vfs_hash_at(PARENT, ix->mask_ptr[0], ix->mask_len[0]));
+	       ix->mask[0].hash ==
+		       vfs_hash_at(PARENT, ix->mask[0].ptr, ix->mask_len[0]));
 	CHECK(hits == (int)ix->nent, "every stored mask is found by its hash");
 	/* hash(M) and len(M) alone are not the key either: the edges are compared. */
 	{
-		const u8 *m = ix->mask_ptr[0];
+		const u8 *m = ix->mask[0].ptr;
 		const u32 ml = ix->mask_len[0];
 		const u64 mh_head = dir_head8(m, ml);
 		const u64 mh_tail = dir_tail8(m, ml);
 
-		mh = ix->mask_hash[0];
+		mh = ix->mask[0].hash;
 		CHECK(dir_index_mask(ix, mh, ml, mh_head ^ 1u, mh_tail) ==
 			      DIR_HIT_NONE,
 		      "a wrong mask head8 does not select an entry");
@@ -1854,8 +1854,8 @@ static void *late_reader(void *arg)
 	 */
 	v = (u32)ix->slot[0].key.w0 ^ (u32)ix->slot[0].key.w1 ^
 	    ix->slot[0].ent ^ ix->disp[0] ^ (u32)ix->name_key[0].w0 ^
-	    (u32)ix->name_key[0].w1 ^ (u32)(uintptr_t)ix->mask_ptr[0] ^
-	    ix->name_hash[0] ^ ix->mask_hash[0] ^ ix->nent;
+	    (u32)ix->name_key[0].w1 ^ (u32)(uintptr_t)ix->mask[0].ptr ^
+	    ix->name_hash[0] ^ ix->mask[0].hash ^ ix->nent;
 	atomic_store(&g_runs_during_read, atomic_load(&g_rcu_runs));
 	rcu_read_unlock();
 	printf("csv,rcu,reader_read=%u\n", (unsigned)v);
@@ -2269,7 +2269,7 @@ static void scenario_mask_slot(void)
 
 	cases = agree = hits = falls = exact = exact_direct = 0;
 	for (i = 0; i < ix->nent; i++) {
-		const u8 *mask = ix->mask_ptr[i];
+		const u8 *mask = ix->mask[i].ptr;
 		const u32 len = ix->mask_len[i];
 
 		for (j = 0; j < per; j++) {
@@ -2333,7 +2333,7 @@ static void scenario_mask_slot(void)
 	 */
 	firsts = 0;
 	for (i = 0; i < ix->nent; i++)
-		firsts += ix->mask_slot[ix->mask_hash[i] & ix->mask_pos_mask] ==
+		firsts += ix->mask_slot[ix->mask[i].hash & ix->mask_pos_mask] ==
 			  i + 1u;
 	printf("csv,slot,positions_taken=%u,of=%u,cases=%u,agree=%u,direct_hits=%u,falls=%u,exact=%u,exact_direct=%u\n",
 	       firsts, ix->nent, cases, agree, hits, falls, exact,
@@ -2349,11 +2349,11 @@ static void scenario_mask_slot(void)
 
 	/* A name whose four values the map cannot confirm is the table's answer. */
 	{
-		const u8 *mask = ix->mask_ptr[0];
+		const u8 *mask = ix->mask[0].ptr;
 		const u32 len = ix->mask_len[0];
 		const u64 head = dir_head8(mask, len);
 		const u64 tail = dir_tail8(mask, len);
-		const u32 hash = ix->mask_hash[0];
+		const u32 hash = ix->mask[0].hash;
 		u32 wrong = 0;
 
 		wrong += dir_index_mask(ix, hash, len, head ^ 1u, tail) !=

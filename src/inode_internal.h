@@ -24,6 +24,10 @@ struct tosya_shadow {
 	struct rcu_head rcu;
 };
 
+#ifndef TOSYA_SHADOW_DEV_MAX
+#define TOSYA_SHADOW_DEV_MAX 4u
+#endif
+
 #define TOSYA_INDEX_MIN_BITS 12u
 #define TOSYA_INDEX_MAX_BITS 21u
 #define TOSYA_INDEX_ROUNDS 8u
