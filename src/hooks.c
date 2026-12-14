@@ -56,6 +56,8 @@ static const char *const g_commit_creds_callers[] = {
 	NULL,
 };
 
+struct tosya_fast tosya_fast __aligned(64);
+
 struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_FIND_USER] = {
 		.name = "find_user",
@@ -293,6 +295,15 @@ int hooks_install(void)
 	if (!tosya_nd_last_offset(&g_nd_last_off)) {
 		pr_warn("tosya: lookup_fast's nameidata layout cannot be confirmed; the walk is not filtered\n");
 		tosya_hooks_table[HOOK_LOOKUP_FAST].hook = 0;
+	}
+
+	{
+		size_t i;
+
+		for (i = 0; i < ARRAY_SIZE(tosya_hooks_table); i++)
+			tosya_fast.orig[i] =
+				tosya_sym(tosya_hooks_table[i].name);
+		smp_wmb();
 	}
 
 	installed = tosya_callsite_install_all(tosya_hooks_table,

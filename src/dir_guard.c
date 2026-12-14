@@ -206,6 +206,10 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	smp_store_release(&g_dir_guards, n + 1u);
 	smp_store_release(&g_dir_pool_bytes,
 			  (unsigned long)(n + 1u) * sizeof(struct dir_guard));
+#ifdef __KERNEL__
+	smp_store_release(&tosya_fast.dir_pool_bytes,
+			  (unsigned long)(n + 1u) * sizeof(struct dir_guard));
+#endif
 	WRITE_ONCE(inode->i_op, &g->iop);
 	return 0;
 }
@@ -485,6 +489,9 @@ void dir_guard_remove_all(void)
 	n = smp_load_acquire(&g_dir_guards);
 	/* With the pool bound at zero no new lookup can find a record. */
 	smp_store_release(&g_dir_pool_bytes, 0);
+#ifdef __KERNEL__
+	smp_store_release(&tosya_fast.dir_pool_bytes, 0);
+#endif
 	smp_store_release(&g_dir_guards, 0);
 	for (i = 0; i < n; i++) {
 		struct dir_guard *g = &g_dir_pool[i];

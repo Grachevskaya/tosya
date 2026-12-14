@@ -337,6 +337,14 @@ void tosya_status_note(int error);
 int policy_init(void);
 void policy_free(void);
 
+#ifdef __KERNEL__
+struct tosya_fast {
+	unsigned long orig[5];
+	unsigned long dir_pool_bytes;
+} __aligned(64);
+extern struct tosya_fast tosya_fast;
+#endif
+
 int hooks_install(void);
 void hooks_remove(void);
 

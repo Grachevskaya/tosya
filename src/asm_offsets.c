@@ -23,7 +23,7 @@ int tosya_asm_offsets(void)
 	OFFSET(OFF_INODE_ISB, inode, i_sb);
 	OFFSET(OFF_FOP_OPEN, file_operations, open);
 	OFFSET(OFF_SB_DEV, super_block, s_dev);
-	OFFSET(OFF_HOOK_ORIG, tosya_callsite_hook, orig);
-	DEFINE(SIZEOF_HOOK, sizeof(struct tosya_callsite_hook));
+	OFFSET(OFF_FAST_ORIG, tosya_fast, orig);
+	OFFSET(OFF_FAST_DIR_POOL_BYTES, tosya_fast, dir_pool_bytes);
 	return 0;
 }

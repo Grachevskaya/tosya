@@ -21,7 +21,7 @@
 #define HOOK_UNLOCK_NEW_INODE	3
 #define HOOK_EVICT		4
 
-#define OFF_ORIG(idx)		((idx) * SIZEOF_HOOK + OFF_HOOK_ORIG)
+#define OFF_ORIG(idx)		(OFF_FAST_ORIG + (idx) * 8)
 
 #define TOSYA_APP_MIN		10000
 #define TOSYA_APP_SPAN		10000
@@ -42,8 +42,8 @@ SYM_FUNC_START(tosya_commit_creds_asm)
 	cbnz	x9, .Lcc_orig
 	b	tosya_commit_creds_slow
 .Lcc_orig:
-	adrp	x16, tosya_hooks_table
-	add	x16, x16, :lo12:tosya_hooks_table
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
 	ldr	x16, [x16, #OFF_ORIG(HOOK_COMMIT_CREDS)]
 	br	x16
 SYM_FUNC_END(tosya_commit_creds_asm)
@@ -73,8 +73,8 @@ SYM_FUNC_START(tosya_find_user_asm)
 	lsr	x11, x11, x10
 	tbnz	x11, #0, .Lfu_ruled
 .Lfu_orig:
-	adrp	x16, tosya_hooks_table
-	add	x16, x16, :lo12:tosya_hooks_table
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
 	ldr	x16, [x16, #OFF_ORIG(HOOK_FIND_USER)]
 	br	x16
 .Lfu_untagged:
@@ -114,13 +114,14 @@ SYM_FUNC_START(tosya_lookup_fast_asm)
 	adrp	x14, g_dir_pool
 	add	x14, x14, :lo12:g_dir_pool
 	sub	x13, x13, x14
-	adrp	x15, g_dir_pool_bytes
-	ldr	x15, [x15, :lo12:g_dir_pool_bytes]
+	adrp	x15, tosya_fast
+	add	x15, x15, :lo12:tosya_fast
+	ldr	x15, [x15, #OFF_FAST_DIR_POOL_BYTES]
 	cmp	x13, x15
 	b.lo	.Llf_slow
 .Llf_orig:
-	adrp	x16, tosya_hooks_table
-	add	x16, x16, :lo12:tosya_hooks_table
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
 	ldr	x16, [x16, #OFF_ORIG(HOOK_LOOKUP_FAST)]
 	br	x16
 .Llf_slow:
@@ -144,8 +145,8 @@ SYM_FUNC_START(tosya_evict_asm)
 	cmp	x10, x11
 	b.eq	.Lev_slow
 .Lev_orig:
-	adrp	x16, tosya_hooks_table
-	add	x16, x16, :lo12:tosya_hooks_table
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
 	ldr	x16, [x16, #OFF_ORIG(HOOK_EVICT)]
 	br	x16
 .Lev_slow:
@@ -180,8 +181,8 @@ SYM_FUNC_START(tosya_unlock_inode_asm)
 	subs	w11, w11, #1
 	b.ne	.Lui_loop
 .Lui_orig:
-	adrp	x16, tosya_hooks_table
-	add	x16, x16, :lo12:tosya_hooks_table
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
 	ldr	x16, [x16, #OFF_ORIG(HOOK_UNLOCK_NEW_INODE)]
 	br	x16
 .Lui_slow:
