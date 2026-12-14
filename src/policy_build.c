@@ -49,49 +49,137 @@ static int pair_compare(const void *left, const void *right)
 	return (a->caller > b->caller) - (a->caller < b->caller);
 }
 
-static int build_hiders(struct apply_pair *p, u32 n, u32 *hid, u32 *seen)
+static int app_pair_compare(const void *left, const void *right)
 {
-	u32 i, nh = 0;
+	const struct apply_pair *a = left;
+	const struct apply_pair *b = right;
 
-	for (i = 0; i < n; i++) {
-		const u32 c = p[i].caller % 100000u;
-		const u32 mask = 1u << (c & 31u);
-		u32 *word;
-
-		if (c == 0)
-			continue;
-		word = &seen[c >> 5];
-		if (*word & mask)
-			continue;
-		*word |= mask;
-		if (nh == POLICY_MAX_CALLERS)
-			return -1;
-		hid[nh++] = c;
-	}
-	return (int)nh;
+	if (a->caller != b->caller)
+		return a->caller < b->caller ? -1 : 1;
+	return (a->target > b->target) - (a->target < b->target);
 }
 
-static int layout_cids(struct layout *l, const u32 *hid, u32 nh)
+struct group_desc {
+	u64 hash;
+	u32 off;
+	u32 len;
+};
+
+static u64 target_list_hash(const u32 *targets, u32 n)
 {
+	u64 h = 0xcbf29ce484222325ull ^ ((u64)n << 32);
 	u32 i;
+
+	for (i = 0; i < n; i++) {
+		h ^= targets[i];
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+/*
+ * Fold callers with identical target sets into shared group ids (stored in
+ * l->cid[app]). When hundreds of apps share a small number of hiding templates,
+ * ngroups <= 64 keeps nmask_words == 1 and shrinks mask_pool dramatically.
+ */
+static int layout_caller_groups(struct layout *l, const struct apply_pair *p,
+				u32 n, u32 *out_ncallers, u32 *out_ngroups)
+{
+	struct apply_pair *by_app = NULL;
+	struct group_desc *gdesc = NULL;
+	u32 *gtargets = NULL;
+	u32 i, m = 0, ncallers = 0, ngroups = 0, nt_used = 0;
+	int rc = -ENOMEM;
 
 	l->cid = kmalloc_array(POLICY_APP_ID_SPAN, sizeof(*l->cid), GFP_KERNEL);
 	if (!l->cid)
-		return -1;
+		return -ENOMEM;
 	for (i = 0; i < POLICY_APP_ID_SPAN; i++)
 		l->cid[i] = 0xffffu;
-	for (i = 0; i < nh; i++) {
-		u32 app = hid[i] % 100000u;
 
+	by_app = kvcalloc(n, sizeof(*by_app), GFP_KERNEL);
+	if (!by_app)
+		return -ENOMEM;
+
+	for (i = 0; i < n; i++) {
+		const u32 app = p[i].caller % 100000u;
+
+		if (app == 0)
+			continue;
 		if (app < POLICY_APP_ID_MIN ||
 		    app >= POLICY_APP_ID_MIN + POLICY_APP_ID_SPAN) {
-			pr_warn("tosya: caller %u is not an app uid; it cannot be matched\n",
-				hid[i]);
+			pr_warn_once(
+				"tosya: caller %u is not an app uid; it cannot be matched\n",
+				p[i].caller);
 			continue;
 		}
-		l->cid[app - POLICY_APP_ID_MIN] = (u16)i;
+		by_app[m].caller = app - POLICY_APP_ID_MIN;
+		by_app[m].target = p[i].target;
+		m++;
 	}
-	return 0;
+	if (m == 0) {
+		*out_ncallers = 0;
+		*out_ngroups = 0;
+		kvfree(by_app);
+		return 0;
+	}
+
+	sort(by_app, m, sizeof(*by_app), app_pair_compare, NULL);
+
+	gdesc = kvcalloc(POLICY_MAX_CALLERS, sizeof(*gdesc), GFP_KERNEL);
+	gtargets = kvcalloc(m, sizeof(*gtargets), GFP_KERNEL);
+	if (!gdesc || !gtargets)
+		goto out;
+
+	i = 0;
+	while (i < m) {
+		const u32 app = by_app[i].caller;
+		const u32 start = nt_used;
+		u32 j = i, len, g;
+		u64 h;
+
+		while (j < m && by_app[j].caller == app) {
+			const u32 t = by_app[j].target;
+
+			if (nt_used == start || gtargets[nt_used - 1u] != t)
+				gtargets[nt_used++] = t;
+			j++;
+		}
+		len = nt_used - start;
+		h = target_list_hash(gtargets + start, len);
+
+		for (g = 0; g < ngroups; g++) {
+			if (gdesc[g].len == len && gdesc[g].hash == h &&
+			    memcmp(gtargets + gdesc[g].off, gtargets + start,
+				   (size_t)len * sizeof(u32)) == 0)
+				break;
+		}
+		if (g == ngroups) {
+			if (ngroups >= POLICY_MAX_CALLERS) {
+				rc = -ENOSPC;
+				goto out;
+			}
+			gdesc[ngroups].hash = h;
+			gdesc[ngroups].off = start;
+			gdesc[ngroups].len = len;
+			ngroups++;
+		} else {
+			/* Reclaim scratch space when matched an existing group. */
+			nt_used = start;
+		}
+		l->cid[app] = (u16)g;
+		ncallers++;
+		i = j;
+	}
+
+	*out_ncallers = ncallers;
+	*out_ngroups = ngroups;
+	rc = 0;
+out:
+	kvfree(gtargets);
+	kvfree(gdesc);
+	kvfree(by_app);
+	return rc;
 }
 
 static bool trial_fit(const struct apply_pair *p, u32 n, u8 *used, u32 nlines,
@@ -300,9 +388,8 @@ int policy_apply(const u32 *pairs, u32 npairs)
 	struct policy *np;
 	struct layout l = {};
 	struct apply_pair *tmp = NULL;
-	u32 *hid = NULL, *seen = NULL;
-	u32 i, n = 0, wild = 0;
-	int nh, ok = 0, rc = 0;
+	u32 i, n = 0, wild = 0, ncallers = 0, ngroups = 0;
+	int ok = 0, rc = 0;
 
 	if (npairs > POLICY_MAX_PAIRS) {
 		pr_err("tosya: %u pair(s) exceeds cap %u; keeping previous policy\n",
@@ -321,9 +408,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		return -ENOMEM;
 
 	tmp = kvcalloc(npairs, sizeof(*tmp), GFP_KERNEL);
-	hid = kcalloc(POLICY_MAX_CALLERS, sizeof(*hid), GFP_KERNEL);
-	seen = kcalloc((100000u + 31u) / 32u, sizeof(*seen), GFP_KERNEL);
-	if (!tmp || !hid || !seen) {
+	if (!tmp) {
 		rc = -ENOMEM;
 		goto out;
 	}
@@ -349,17 +434,15 @@ int policy_apply(const u32 *pairs, u32 npairs)
 
 	sort(tmp, n, sizeof(*tmp), pair_compare, NULL);
 
-	nh = build_hiders(tmp, n, hid, seen);
-	if (nh < 0) {
-		pr_err("tosya: more than %u callers; keeping previous policy\n",
+	rc = layout_caller_groups(&l, tmp, n, &ncallers, &ngroups);
+	if (rc == -ENOSPC) {
+		pr_err("tosya: more than %u distinct caller rule groups; keeping previous policy\n",
 		       POLICY_MAX_CALLERS);
-		rc = -ENOSPC;
-	} else if (layout_cids(&l, hid, (u32)nh)) {
-		pr_err("tosya: cannot lay out %d caller(s); keeping previous policy\n",
-		       nh);
-		rc = -ENOMEM;
+	} else if (rc != 0) {
+		pr_err("tosya: cannot lay out caller groups (%d); keeping previous policy\n",
+		       rc);
 	} else {
-		l.nmask_words = nh ? ((u32)nh + 63) / 64 : 1;
+		l.nmask_words = ngroups ? (ngroups + 63u) / 64u : 1u;
 		if (layout_targets(&l, tmp, n)) {
 			pr_err("tosya: cannot lay out %u pair(s); keeping previous policy\n",
 			       n);
@@ -377,7 +460,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		np->nlines = l.nlines;
 		np->nmask_words = l.nmask_words;
 		np->npairs = n;
-		np->ncallers = nh > 0 ? (u32)nh : 0;
+		np->ncallers = ncallers;
 		np->wild = wild;
 		l.tgt = NULL;
 		l.masks = NULL;
@@ -410,8 +493,6 @@ out:
 	kfree(l.masks);
 	kfree(l.tgt);
 	kfree(l.cid);
-	kfree(seen);
-	kfree(hid);
 	kvfree(tmp);
 
 	if (!ok) {
@@ -419,9 +500,9 @@ out:
 		return rc;
 	}
 
-	pr_info("tosya: injected %u pair(s), %u caller(s), %u line(s), %u mask word(s) in %u mask(s), probe %u\n",
-		npairs, np->ncallers, np->nlines, np->nmask_words, l.nmasks,
-		np->nprobe);
+	pr_info("tosya: injected %u pair(s), %u caller(s) in %u group(s), %u line(s), %u mask word(s) in %u mask(s), probe %u\n",
+		npairs, np->ncallers, ngroups, np->nlines, np->nmask_words,
+		l.nmasks, np->nprobe);
 	return 0;
 }
 
