@@ -12,13 +12,11 @@ struct dir_ent {
 	u32 mask_hash; // precomputed hash(M)
 };
 
-/* Single-level 2-bucket cuckoo table parameters (kept <= 1/2 full). */
-#define DIR_LOAD_NUM 1u
-#define DIR_LOAD_DEN 2u
-#define DIR_SLOT_BITS_MIN 3u
-#define DIR_SLOT_BITS_MAX 20u
-#define DIR_CUCKOO_KICKS 64u
-#define DIR_PH_SEEDS 8u
+/* Single-cacheline 3-way bucket index parameters. */
+#define DIR_BUCKET_WAYS 3u
+#define DIR_BUCKET_BITS_MIN 3u
+#define DIR_BUCKET_BITS_MAX 19u
+#define DIR_PH_SEEDS 16u
 /* Group id for callers with no directory hiding rules. */
 #define DIR_GROUP_NONE 0xffffu
 #define DIR_GROUPS_BYTES (TOSYA_APP_SPAN * sizeof(u16))
@@ -49,17 +47,16 @@ struct dir_names {
 	struct rcu_head rcu;
 };
 
-struct dir_key {
-	u64 w0;
-	u64 w1;
-};
-
-/* 32-byte slot (2 slots per 64-byte cache line) with inline mask_ptr/mask_hash. */
-struct dir_slot {
-	struct dir_key key;
-	const u8 *mask_ptr;
-	u32 mask_hash;
-	u32 ent; // entry index + 1, 0 = empty
+/*
+ * 64-byte cache-line-aligned 3-way bucket with inline mask_ptr/mask_hash.
+ * Every lookup reads exactly one cache line and compares all 3 fingerprints
+ * branchlessly.
+ */
+struct dir_bucket {
+	u64 fp[DIR_BUCKET_WAYS]; // 0 = empty, non-zero = 64-bit fingerprint
+	const u8 *mask_ptr[DIR_BUCKET_WAYS];
+	u32 mask_hash[DIR_BUCKET_WAYS];
+	u32 pad;
 };
 
 struct dir_mask_val {
@@ -69,28 +66,26 @@ struct dir_mask_val {
 };
 
 /*
- * Per-parent single-level 2-bucket cuckoo index (single RCU allocation).
+ * Per-parent single-cacheline 3-way index (single RCU allocation).
  * Keyed by the VFS salted full_name_hash(parent, name) so fast-path queries
- * reuse nd->last.hash directly; @callers filters unlisted callers in one bit
- * test and each 32-byte slot embeds mask_ptr + mask_hash to avoid a second
- * dependent memory read on hit.
+ * reuse nd->last.hash directly; each 64-byte bucket embeds mask_ptr + mask_hash
+ * to avoid a second dependent memory read on hit or miss.
  */
 struct dir_index {
 	u64 key0;
 	u64 key1;
-	u64 ph_a1;
-	u64 ph_a2;
+	u64 ph_a;
 	u32 nent;
 	u32 bits;
 	u32 shift;
 	u32 bytes;
 	u16 wild_group; // group id for caller-0 wildcard rules, or DIR_GROUP_NONE
 	u16 ngroups;
-	struct dir_slot *slot; // [1 << bits]
+	struct dir_bucket *bucket; // [1 << bits], 64-byte aligned
 	const u16 *
 		group; // shared [TOSYA_APP_SPAN] map owned by published dir_names
 #ifndef __KERNEL__
-	struct dir_key *name_key; // [nent] host-test inspection only
+	u32 *bucket_ent; // [(1 << bits) * DIR_BUCKET_WAYS], host-test only
 	struct dir_mask_val *mask; // [nent] host-test inspection only
 	u32 *mask_len; // [nent] host-test inspection only
 	u32 *name_hash; // [nent] host-test inspection only
@@ -186,29 +181,20 @@ static inline u64 dir_mix64(u64 x)
 	return x ^ (x >> 31);
 }
 
-// Fold (token, VFS hash, len, head8, tail8) into a 128-bit key (2 parallel mixes).
-static inline struct dir_key dir_key_make(u64 key0, u64 key1, u32 hash, u32 len,
-					  u64 head8, u64 tail8)
+// Fold (token, seed, grp, VFS hash, len, head8, tail8) into a non-zero 64-bit fingerprint.
+static inline u64 dir_fp_make(u64 key0, u64 key1, u64 ph_a, u32 grp, u32 hash,
+			      u32 len, u64 head8, u64 tail8)
 {
-	struct dir_key k;
 	const u64 hl = ((u64)len << 32) | hash;
-	const u64 h = head8 ^ ((head8 << 1) | (head8 >> 63));
-	const u64 t = tail8 ^ ((tail8 << 32) | (tail8 >> 32));
+	const u64 a = (key0 ^ 0x9e3779b97f4a7c15ull) ^ hl ^ head8 ^
+		      ((u64)(grp + 1u) * ph_a);
+	const u64 b = (key1 ^ ph_a) ^ tail8 ^ ((head8 << 1) | (head8 >> 63)) ^
+		      (hl >> 32);
+	const unsigned __int128 prod =
+		(unsigned __int128)a * (unsigned __int128)b;
+	const u64 fp = (u64)prod ^ (u64)(prod >> 64);
 
-	k.w0 = dir_mix64(key0 ^ hl ^ h ^ t);
-	k.w1 = dir_mix64(key1 ^ (hl + h) ^ t);
-	return k;
-}
-
-// Mix caller app id (+1 so empty zeroed slots never match) into a name key.
-static inline struct dir_key dir_pair_key(const struct dir_key *name, u32 app)
-{
-	const u64 a = (u64)app + 1u;
-	struct dir_key k;
-
-	k.w0 = name->w0 ^ (a * 0x9e3779b97f4a7c15ull);
-	k.w1 = name->w1 ^ (a * 0xc2b2ae3d27d4eb4full) ^ (name->w0 >> 17);
-	return k;
+	return fp != 0ull ? fp : 1ull;
 }
 
 // Read up to 8 leading (or trailing if @tail) bytes as a little-endian word.
@@ -257,73 +243,67 @@ static inline bool dir_index_caller(const struct dir_index *ix, u32 app)
 	return ix->wild_group != DIR_GROUP_NONE;
 }
 
-static inline u32 dir_index_pos1(const struct dir_index *ix,
-				 const struct dir_key *key)
+static inline u32 dir_bucket_pos(const struct dir_index *ix, u64 fp)
 {
-	return (u32)((key->w0 * ix->ph_a1) >> ix->shift);
+	return (u32)((fp * 0xbf58476d1ce4e5b9ull) >> ix->shift);
 }
 
-static inline u32 dir_index_pos2(const struct dir_index *ix,
-				 const struct dir_key *key, u32 p1)
+/*
+ * Branchless single-cacheline 3-way lookup: selects mask_ptr and mask_hash
+ * directly from the 64-byte bucket and returns 1 on hit, 0 on miss.
+ */
+static inline u32 dir_index_lookup_mask(const struct dir_index *ix, u32 grp,
+					u32 hash, u32 len, u64 head8, u64 tail8,
+					const u8 *orig_name, u32 orig_hash,
+					const u8 **mask_bytes, u32 *mask_hash)
 {
-	const u32 p2 = (u32)((key->w1 * ix->ph_a2) >> ix->shift);
+	const u64 fp = dir_fp_make(ix->key0, ix->key1, ix->ph_a, grp, hash, len,
+				   head8, tail8);
+	const struct dir_bucket *bk = &ix->bucket[dir_bucket_pos(ix, fp)];
+	const unsigned long m0 = 0ul - (unsigned long)(bk->fp[0] == fp);
+	const unsigned long m1 = 0ul - (unsigned long)(bk->fp[1] == fp);
+	const unsigned long m2 = 0ul - (unsigned long)(bk->fp[2] == fp);
+	const unsigned long hit = m0 | m1 | m2;
 
-	return p2 == p1 ? (p2 ^ 1u) : p2;
+	*mask_bytes = (const u8 *)(((unsigned long)bk->mask_ptr[0] & m0) |
+				   ((unsigned long)bk->mask_ptr[1] & m1) |
+				   ((unsigned long)bk->mask_ptr[2] & m2) |
+				   ((unsigned long)orig_name & ~hit));
+	*mask_hash = (bk->mask_hash[0] & (u32)m0) |
+		     (bk->mask_hash[1] & (u32)m1) |
+		     (bk->mask_hash[2] & (u32)m2) | (orig_hash & ~(u32)hit);
+	return (u32)(hit != 0ul);
 }
 
-/* Branchless 2-bucket cuckoo lookup; returns matched slot or NULL. */
-static inline const struct dir_slot *
-dir_index_lookup_slot(const struct dir_index *ix, const struct dir_key *key)
+#ifndef __KERNEL__
+/* Host-test entry index lookup; returns entry index or DIR_HIT_NONE. */
+static inline u32 dir_index_lookup(const struct dir_index *ix, u64 fp)
 {
-	const u32 p1 = dir_index_pos1(ix, key);
-	const u32 p2 = dir_index_pos2(ix, key, p1);
-	const struct dir_slot *s1 = &ix->slot[p1];
-	const struct dir_slot *s2 = &ix->slot[p2];
-	const u64 d1 = (s1->key.w0 ^ key->w0) | (s1->key.w1 ^ key->w1);
-	const u64 d2 = (s2->key.w0 ^ key->w0) | (s2->key.w1 ^ key->w1);
-	const u32 h1 = (u32)(d1 == 0u) & (u32)(s1->ent != 0u);
-	const u32 h2 = (u32)(d2 == 0u) & (u32)(s2->ent != 0u);
-	const unsigned long m1 = 0ul - (unsigned long)h1;
-	const unsigned long m2 = 0ul - (unsigned long)h2;
+	const u32 pos = dir_bucket_pos(ix, fp);
+	const struct dir_bucket *bk = &ix->bucket[pos];
+	const u32 *ents = &ix->bucket_ent[pos * DIR_BUCKET_WAYS];
+	u32 k;
 
-	return (const struct dir_slot *)(((unsigned long)s1 & m1) |
-					 ((unsigned long)s2 & m2));
-}
-
-/* Branchless slot index lookup; returns entry index or DIR_HIT_NONE. */
-static inline u32 dir_index_lookup(const struct dir_index *ix,
-				   const struct dir_key *key)
-{
-	const struct dir_slot *s = dir_index_lookup_slot(ix, key);
-
-	return s != NULL ? s->ent - 1u : DIR_HIT_NONE;
-}
-
-/* Return matched slot for (@app, name), or NULL. */
-static inline const struct dir_slot *
-dir_index_hidden_slot(const struct dir_index *ix, u32 app, u32 hash, u32 len,
-		      u64 head8, u64 tail8)
-{
-	const u16 grp = (app < TOSYA_APP_SPAN) ? ix->group[app] :
-						 ix->wild_group;
-	struct dir_key name, key;
-
-	if (grp == DIR_GROUP_NONE)
-		return NULL;
-	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
-	key = dir_pair_key(&name, grp);
-	return dir_index_lookup_slot(ix, &key);
+	for (k = 0; k < DIR_BUCKET_WAYS; k++) {
+		if (bk->fp[k] == fp)
+			return ents[k] - 1u;
+	}
+	return DIR_HIT_NONE;
 }
 
 /* Return hidden entry index for (@app, name), or DIR_HIT_NONE. */
 static inline u32 dir_index_hidden(const struct dir_index *ix, u32 app,
 				   u32 hash, u32 len, u64 head8, u64 tail8)
 {
-	const struct dir_slot *s =
-		dir_index_hidden_slot(ix, app, hash, len, head8, tail8);
+	const u16 grp = (app < TOSYA_APP_SPAN) ? ix->group[app] :
+						 ix->wild_group;
 
-	return s != NULL ? s->ent - 1u : DIR_HIT_NONE;
+	if (grp == DIR_GROUP_NONE)
+		return DIR_HIT_NONE;
+	return dir_index_lookup(ix, dir_fp_make(ix->key0, ix->key1, ix->ph_a,
+						grp, hash, len, head8, tail8));
 }
+#endif
 
 void dir_index_free(struct dir_index *ix);
 bool dir_names_group_build(struct dir_names *set);

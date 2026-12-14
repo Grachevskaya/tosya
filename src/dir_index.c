@@ -25,16 +25,14 @@ void dir_index_free(struct dir_index *ix)
 		kvfree_rcu(ix, rcu);
 }
 
-// Multiply-shift seed pairs tried before growing the table.
-static const u64 dir_ph_a1[DIR_PH_SEEDS] = {
+// Odd 64-bit multiplier seeds tried before growing the bucket table.
+static const u64 dir_ph_seeds[DIR_PH_SEEDS] = {
 	0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull, 0x94d049bb133111ebull,
 	0xd6e8feb86659fd93ull, 0xa0761d6478bd642full, 0xe7037ed1a0b428dbull,
-	0x8ebc6af09c88c6e3ull, 0x589965cc75374cc3ull,
-};
-static const u64 dir_ph_a2[DIR_PH_SEEDS] = {
-	0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull,
-	0x85ebca77c2b2ae63ull, 0xff51afd7ed558ccdull, 0xc4ceb9fe1a85ec53ull,
-	0x9e3779b185ebca87ull, 0xbf58476d1ce4e5b9ull,
+	0x8ebc6af09c88c6e3ull, 0x589965cc75374cc3ull, 0xc2b2ae3d27d4eb4full,
+	0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull, 0x85ebca77c2b2ae63ull,
+	0xff51afd7ed558ccdull, 0xc4ceb9fe1a85ec53ull, 0x9e3779b185ebca87ull,
+	0x517cc1b727220a95ull,
 };
 
 static u32 dir_pair_count(const struct dir_names *s)
@@ -47,45 +45,46 @@ static u32 dir_pair_count(const struct dir_names *s)
 	return n;
 }
 
-/* Smallest power-of-two slot count that keeps items / slots <= 3/5. */
+/* Smallest power-of-two bucket count that keeps average load <= 0.5 items/bucket. */
 static u32 dir_index_bits(u32 items)
 {
-	u32 bits = DIR_SLOT_BITS_MIN;
-	const u64 want = (u64)items * DIR_LOAD_DEN;
+	u32 bits = DIR_BUCKET_BITS_MIN;
 
-	while (bits < DIR_SLOT_BITS_MAX &&
-	       want > (u64)(1u << bits) * DIR_LOAD_NUM)
+	while (bits < DIR_BUCKET_BITS_MAX &&
+	       (u64)items * 2u > (u64)(1u << bits))
 		bits++;
 	return bits;
 }
 
-/* Insert one (key, mask_ptr, mask_hash, ent) slot using 2-bucket cuckoo kicks. */
-static bool dir_cuckoo_insert(struct dir_index *ix, struct dir_slot cur)
+struct dir_ent_meta {
+	u64 head8;
+	u64 tail8;
+	u32 nh;
+	u32 len;
+};
+
+/* Insert one (fp, mask_ptr, mask_hash, ent) into its single 3-way bucket. */
+static bool dir_bucket_insert(struct dir_index *ix, u64 fp, const u8 *mask_ptr,
+			      u32 mask_hash, u32 ent)
 {
-	u32 kick;
+	const u32 pos = dir_bucket_pos(ix, fp);
+	struct dir_bucket *bk = &ix->bucket[pos];
+	u32 k;
 
-	for (kick = 0; kick < DIR_CUCKOO_KICKS; kick++) {
-		const u32 p1 = dir_index_pos1(ix, &cur.key);
-		const u32 p2 = dir_index_pos2(ix, &cur.key, p1);
-		struct dir_slot *s1 = &ix->slot[p1];
-		struct dir_slot *s2 = &ix->slot[p2];
-		struct dir_slot *dst;
-		struct dir_slot evicted;
-
-		if (s1->ent == 0u ||
-		    (s1->key.w0 == cur.key.w0 && s1->key.w1 == cur.key.w1)) {
-			*s1 = cur;
+	for (k = 0; k < DIR_BUCKET_WAYS; k++) {
+		if (bk->fp[k] == fp)
+			return false;
+		if (bk->fp[k] == 0ull) {
+			bk->fp[k] = fp;
+			bk->mask_ptr[k] = mask_ptr;
+			bk->mask_hash[k] = mask_hash;
+#ifndef __KERNEL__
+			ix->bucket_ent[pos * DIR_BUCKET_WAYS + k] = ent + 1u;
+#else
+			(void)ent;
+#endif
 			return true;
 		}
-		if (s2->ent == 0u ||
-		    (s2->key.w0 == cur.key.w0 && s2->key.w1 == cur.key.w1)) {
-			*s2 = cur;
-			return true;
-		}
-		dst = (kick & 1u) ? s2 : s1;
-		evicted = *dst;
-		*dst = cur;
-		cur = evicted;
 	}
 	return false;
 }
@@ -306,34 +305,45 @@ out:
 }
 
 /*
- * Lay @set out in @ix using 2-bucket cuckoo hashing with ph_a1/ph_a2 over the
- * deduplicated rule-set groups already built on @set.
+ * Precompute per-entry VFS hash, edge words, and parent-salted mask hash once
+ * before trying bucket seeds.
  */
-static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
-			  struct dir_key *name_key, struct dir_mask_val *masks,
-			  const struct dentry *parent)
+static bool dir_index_prep_ents(const struct dir_names *set,
+				struct dir_ent_meta *meta,
+				struct dir_mask_val *masks,
+				const struct dentry *parent)
 {
-	const u32 nent = set->nent;
 	u32 i;
 
-	for (i = 0; i < nent; i++) {
+	for (i = 0; i < set->nent; i++) {
 		const struct dir_ent *e = &set->ent[i];
 		const u8 *name = set->arena + e->name_off;
 		const u8 *mask;
 		const u32 nh = dir_vfs_hash(parent, name, e->len);
 
 		if (dir_mask_pool_get(set, (u32)e->hash, e->len, &mask) != 0)
-			return DIR_FILL_FATAL;
-		name_key[i] = dir_key_make(set->key0, set->key1, nh, e->len,
-					   dir_head8(name, e->len),
-					   dir_tail8(name, e->len));
+			return false;
+		meta[i].head8 = dir_head8(name, e->len);
+		meta[i].tail8 = e->len > 8u ? dir_tail8(name, e->len) :
+					      meta[i].head8;
+		meta[i].nh = nh;
+		meta[i].len = e->len;
 		masks[i].hash = dir_vfs_hash(parent, mask, e->len);
 		masks[i].ptr = mask;
-#ifndef __KERNEL__
-		ix->mask_len[i] = e->len;
-		ix->name_hash[i] = nh;
-#endif
 	}
+	return true;
+}
+
+/*
+ * Lay @set out in @ix using single-cacheline 3-way buckets with @ix->ph_a over
+ * the deduplicated rule-set groups already built on @set.
+ */
+static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
+			  const struct dir_ent_meta *meta,
+			  const struct dir_mask_val *masks)
+{
+	u32 i;
+
 	ix->group = set->group_map;
 	ix->wild_group = set->wild_group;
 	ix->ngroups = set->ngroups;
@@ -341,81 +351,89 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		const u32 pair = set->gpairs[i];
 		const u32 grp = DIR_PAIR_APP(pair);
 		const u32 ent = DIR_PAIR_ENT(pair) - 1u;
-		struct dir_slot cur;
+		const struct dir_ent_meta *m = &meta[ent];
+		const u64 fp = dir_fp_make(ix->key0, ix->key1, ix->ph_a, grp,
+					   m->nh, m->len, m->head8, m->tail8);
 
-		cur.key = dir_pair_key(&name_key[ent], grp);
-		cur.mask_ptr = masks[ent].ptr;
-		cur.mask_hash = masks[ent].hash;
-		cur.ent = ent + 1u;
-		if (!dir_cuckoo_insert(ix, cur))
+		if (!dir_bucket_insert(ix, fp, masks[ent].ptr, masks[ent].hash,
+				       ent))
 			return DIR_FILL_RETRY;
 	}
 	return DIR_FILL_OK;
 }
 
 /*
- * Build one parent's single-level 2-bucket cuckoo index of @set.
+ * Build one parent's single-cacheline 3-way index of @set.
  */
 struct dir_index *dir_index_build(const struct dir_names *set,
 				  const struct dentry *parent)
 {
 	const u32 nent = set->nent;
 	const u32 entries = nent != 0u ? nent : 1u;
-	const size_t keys = (size_t)entries * sizeof(struct dir_key);
-	const size_t masks_bytes =
-		(size_t)entries * sizeof(struct dir_mask_val);
-#ifdef __KERNEL__
-	struct dir_key *tmp_keys = kvzalloc(keys, GFP_KERNEL);
-	struct dir_mask_val *tmp_masks = kvzalloc(masks_bytes, GFP_KERNEL);
-#else
-	const size_t hashes = (size_t)entries * sizeof(u32);
-#endif
+	struct dir_ent_meta *meta =
+		kvzalloc((size_t)entries * sizeof(*meta), GFP_KERNEL);
+	struct dir_mask_val *tmp_masks =
+		kvzalloc((size_t)entries * sizeof(*tmp_masks), GFP_KERNEL);
 	u32 bits;
 
 #ifdef __KERNEL__
-	if (tmp_keys == NULL || tmp_masks == NULL) {
-		kvfree(tmp_keys);
+	BUILD_BUG_ON(sizeof(struct dir_bucket) != 64);
+#endif
+
+	if (meta == NULL || tmp_masks == NULL ||
+	    !dir_index_prep_ents(set, meta, tmp_masks, parent)) {
+		kvfree(meta);
 		kvfree(tmp_masks);
 		return NULL;
 	}
-#endif
 
-	for (bits = dir_index_bits(set->ngpairs); bits <= DIR_SLOT_BITS_MAX;
+	for (bits = dir_index_bits(set->ngpairs); bits <= DIR_BUCKET_BITS_MAX;
 	     bits++) {
-		const u32 slots = 1u << bits;
+		const u32 nbuckets = 1u << bits;
+		const size_t buckets_bytes =
+			(size_t)nbuckets * sizeof(struct dir_bucket);
 		struct dir_index *ix;
 		u8 *p;
 		size_t total;
 		u32 seed;
 
-		total = sizeof(*ix) + 32u;
-		total += (size_t)slots * sizeof(struct dir_slot) + 8u;
+		total = sizeof(*ix) + 64u;
+		total += buckets_bytes + 8u;
 #ifndef __KERNEL__
-		total += keys + 8u;
-		total += masks_bytes + 8u;
-		total += hashes + 8u;
-		total += hashes + 8u;
+		total += (size_t)nbuckets * DIR_BUCKET_WAYS * sizeof(u32) + 8u;
+		total += (size_t)entries * sizeof(struct dir_mask_val) + 8u;
+		total += (size_t)entries * sizeof(u32) + 8u;
+		total += (size_t)entries * sizeof(u32) + 8u;
 #endif
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL) {
-#ifdef __KERNEL__
-			kvfree(tmp_keys);
+			kvfree(meta);
 			kvfree(tmp_masks);
-#endif
 			return NULL;
 		}
-		p = (u8 *)(((unsigned long)((u8 *)ix + sizeof(*ix)) + 31ul) &
-			   ~31ul);
-		ix->slot = (struct dir_slot *)p;
+		p = (u8 *)(((unsigned long)((u8 *)ix + sizeof(*ix)) + 63ul) &
+			   ~63ul);
+		ix->bucket = (struct dir_bucket *)p;
 #ifndef __KERNEL__
-		p = DIR_ALIGN(p + (size_t)slots * sizeof(struct dir_slot));
-		ix->name_key = (struct dir_key *)p;
-		p = DIR_ALIGN(p + keys);
+		p = DIR_ALIGN(p + buckets_bytes);
+		ix->bucket_ent = (u32 *)p;
+		p = DIR_ALIGN(p +
+			      (size_t)nbuckets * DIR_BUCKET_WAYS * sizeof(u32));
 		ix->mask = (struct dir_mask_val *)p;
-		p = DIR_ALIGN(p + masks_bytes);
+		p = DIR_ALIGN(p +
+			      (size_t)entries * sizeof(struct dir_mask_val));
 		ix->mask_len = (u32 *)p;
-		p = DIR_ALIGN(p + hashes);
+		p = DIR_ALIGN(p + (size_t)entries * sizeof(u32));
 		ix->name_hash = (u32 *)p;
+		{
+			u32 i;
+
+			for (i = 0; i < nent; i++) {
+				ix->mask[i] = tmp_masks[i];
+				ix->mask_len[i] = meta[i].len;
+				ix->name_hash[i] = meta[i].nh;
+			}
+		}
 #endif
 		ix->key0 = set->key0;
 		ix->key1 = set->key1;
@@ -424,41 +442,24 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		ix->shift = 64u - bits;
 		ix->bytes = (u32)total;
 		for (seed = 0; seed < DIR_PH_SEEDS; seed++) {
-			int rc;
-
-			ix->ph_a1 = dir_ph_a1[seed];
-			ix->ph_a2 = dir_ph_a2[seed];
-#ifdef __KERNEL__
-			rc = dir_index_fill(ix, set, tmp_keys, tmp_masks,
-					    parent);
-#else
-			rc = dir_index_fill(ix, set, ix->name_key, ix->mask,
-					    parent);
-#endif
-			if (rc == DIR_FILL_OK) {
-#ifdef __KERNEL__
-				kvfree(tmp_keys);
+			ix->ph_a = dir_ph_seeds[seed];
+			if (dir_index_fill(ix, set, meta, tmp_masks) ==
+			    DIR_FILL_OK) {
+				kvfree(meta);
 				kvfree(tmp_masks);
-#endif
 				return ix;
 			}
-			if (rc == DIR_FILL_FATAL) {
-				kvfree(ix);
-#ifdef __KERNEL__
-				kvfree(tmp_keys);
-				kvfree(tmp_masks);
+			memset(ix->bucket, 0, buckets_bytes);
+#ifndef __KERNEL__
+			memset(ix->bucket_ent, 0,
+			       (size_t)nbuckets * DIR_BUCKET_WAYS *
+				       sizeof(u32));
 #endif
-				return NULL;
-			}
-			memset(ix->slot, 0,
-			       (size_t)slots * sizeof(struct dir_slot));
 		}
 		kvfree(ix);
 	}
-#ifdef __KERNEL__
-	kvfree(tmp_keys);
+	kvfree(meta);
 	kvfree(tmp_masks);
-#endif
 	return NULL;
 }
 

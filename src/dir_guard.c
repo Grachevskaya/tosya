@@ -71,12 +71,14 @@ dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 		 const u8 **mask_bytes, u32 *mask_hash)
 {
 	const struct dir_index *ix;
-	const struct dir_slot *s, *safe;
-	const u8 *mptr;
-	u32 hit, mhash;
+	u16 grp;
+	u32 hit;
 
 	ix = rcu_dereference(g->idx);
-	if (unlikely(ix == NULL) || ix->group[app] == DIR_GROUP_NONE)
+	if (unlikely(ix == NULL))
+		return false;
+	grp = ix->group[app];
+	if (grp == DIR_GROUP_NONE)
 		return false;
 	{
 		const u64 head8 = dir_head8(last->name, last->len);
@@ -84,23 +86,9 @@ dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 					  dir_tail8(last->name, last->len) :
 					  head8;
 
-		s = dir_index_hidden_slot(ix, app, last->hash, last->len, head8,
-					  tail8);
-	}
-	/*
-	 * Branchless mask selection directly from the matched 32-byte slot
-	 * (already in L1 cache on hit; &ix->slot[0] on miss).
-	 */
-	hit = (u32)(s != NULL);
-	safe = s != NULL ? s : &ix->slot[0];
-	mptr = READ_ONCE(safe->mask_ptr);
-	mhash = READ_ONCE(safe->mask_hash);
-	{
-		const unsigned long mask = 0ul - (unsigned long)hit;
-
-		*mask_bytes = (const u8 *)(((unsigned long)mptr & mask) |
-					   ((unsigned long)last->name & ~mask));
-		*mask_hash = (mhash & (u32)mask) | (last->hash & ~(u32)mask);
+		hit = dir_index_lookup_mask(ix, grp, last->hash, last->len,
+					    head8, tail8, last->name,
+					    last->hash, mask_bytes, mask_hash);
 	}
 	if (unlikely(READ_ONCE(g_mask_handed) == 0u) && hit)
 		WRITE_ONCE(g_mask_handed, 1u);
