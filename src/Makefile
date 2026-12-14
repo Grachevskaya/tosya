@@ -41,8 +41,18 @@ endif
 
 obj-m += tosya.o
 tosya-objs := main.o patch.o callsite.o inline_alloc.o status.o tag.o hooks.o \
-	inode_index.o inode_hook.o dir_mask.o dir_index.o dir_guard.o dir_hook.o \
-	policy.o policy_build.o netlink.o
+	hooks_asm.o inode_index.o inode_hook.o dir_mask.o dir_index.o \
+	dir_guard.o dir_hook.o policy.o policy_build.o netlink.o
+
+$(obj)/hooks_asm.o: $(obj)/kmi_offsets.h
+
+$(obj)/asm_offsets.s: $(src)/asm_offsets.c FORCE
+	$(call if_changed_dep,cc_s_c)
+
+$(obj)/kmi_offsets.h: $(obj)/asm_offsets.s
+	$(Q)sed -ne 's/.*->\([A-Za-z0-9_]*\) [$$#]*\([0-9][0-9]*\).*/#define \1 \2/p' $< > $@
+
+clean-files += asm_offsets.s kmi_offsets.h
 
 ifeq ($(strip $(LSE_HDR)$(SP_REG)$(KGDB_BRK)),)
 else
@@ -57,3 +67,4 @@ endif
 ccflags-y += -I$(MDIR)/include
 ccflags-y += -I$(MDIR)
 ccflags-y += -gz=none
+asflags-y += -I$(obj) -I$(MDIR)/include -I$(MDIR)
