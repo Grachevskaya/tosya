@@ -77,9 +77,17 @@ dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 	ix = rcu_dereference(g->idx);
 	if (unlikely(ix == NULL))
 		return false;
-	grp = ix->group[app];
-	if (grp == DIR_GROUP_NONE)
-		return false;
+	if (likely(ix->ngroups == 1u)) {
+		if (ix->wild_group == DIR_GROUP_NONE &&
+		    !((READ_ONCE(ix->caller_bm[app >> 6]) >> (app & 63u)) &
+		      1ull))
+			return false;
+		grp = 0u;
+	} else {
+		grp = ix->group[app];
+		if (grp == DIR_GROUP_NONE)
+			return false;
+	}
 	{
 		const u64 head8 = dir_head8(last->name, last->len);
 		const u64 tail8 = last->len > 8u ?

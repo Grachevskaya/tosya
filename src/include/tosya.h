@@ -175,7 +175,9 @@ struct policy_hot {
 	const u16 *cid;
 	const struct uid_pair *tgt;
 	const u64 *mask_pool;
+	const u64 *caller_bm;
 	u32 wild;
+	u32 ngroups;
 	u32 nlines_mask;
 	u32 nprobe;
 	u32 nmask_words;
@@ -245,10 +247,24 @@ static __always_inline u32 policy_query_ruled(u32 target, u32 app)
 	rcu_read_lock();
 	// struct policy_hot is the first member of the snapshot, so this is the same object.
 	hot = (const struct policy_hot *)rcu_dereference(g_pol);
-	cid = policy_cid_hot(hot, app);
-	if (likely(cid == POLICY_ID_NONE && !hot->wild)) {
-		rcu_read_unlock();
-		return 0;
+	if (likely(hot->ngroups == 1u && !hot->wild)) {
+		if (unlikely(!tosya_caller_active(hot->caller_bm, app))) {
+			rcu_read_unlock();
+			return 0;
+		}
+		cid = 0u;
+	} else if (hot->ngroups == 0u) {
+		if (!hot->wild) {
+			rcu_read_unlock();
+			return 0;
+		}
+		cid = POLICY_ID_NONE;
+	} else {
+		cid = policy_cid_hot(hot, app);
+		if (likely(cid == POLICY_ID_NONE && !hot->wild)) {
+			rcu_read_unlock();
+			return 0;
+		}
 	}
 	if (likely(hot->nprobe == 1u)) {
 		const u32 h = target ^ (target >> 15);

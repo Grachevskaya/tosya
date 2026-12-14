@@ -44,6 +44,8 @@ struct dir_names {
 	u8 *arena; // name bytes + zeroed TOSYA_NAME_MAX tail
 	u16 *group_map; // [TOSYA_APP_SPAN] shared across all parent dir_index instances
 	u32 *gpairs; // [ngpairs] deduplicated DIR_PAIR_MAKE(group_id, ent + 1)
+	u64 caller_bm[(TOSYA_APP_SPAN + 63u) /
+		      64u]; // 1.25KB bitmap for single-group fast path
 	struct rcu_head rcu;
 };
 
@@ -84,6 +86,7 @@ struct dir_index {
 	struct dir_bucket *bucket; // [1 << bits], 64-byte aligned
 	const u16 *
 		group; // shared [TOSYA_APP_SPAN] map owned by published dir_names
+	const u64 *caller_bm; // shared 1.25KB bitmap owned by published dir_names
 #ifndef __KERNEL__
 	u32 *bucket_ent; // [(1 << bits) * DIR_BUCKET_WAYS], host-test only
 	struct dir_mask_val *mask; // [nent] host-test inspection only

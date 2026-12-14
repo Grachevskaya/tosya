@@ -14,6 +14,7 @@ struct policy {
 	struct uid_pair *tgt;
 	u64 *mask_pool;
 	u16 *cid;
+	u64 caller_bm[TOSYA_CALLER_LONGS];
 	u32 nprobe, nlines, nmask_words, npairs, ncallers;
 	u32 wild;
 };

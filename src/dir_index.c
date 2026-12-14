@@ -148,6 +148,7 @@ bool dir_names_group_build(struct dir_names *set)
 	set->gpairs = NULL;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
 		set->group_map[i] = DIR_GROUP_NONE;
+	memset(set->caller_bm, 0, sizeof(set->caller_bm));
 	if (npairs == 0u)
 		return true;
 
@@ -294,6 +295,14 @@ bool dir_names_group_build(struct dir_names *set)
 					g, gents[metas[g].off + k] + 1u);
 		}
 	}
+	if (set->wild_group != DIR_GROUP_NONE) {
+		memset(set->caller_bm, 0xff, sizeof(set->caller_bm));
+	} else {
+		for (i = 0; i < TOSYA_APP_SPAN; i++) {
+			if (set->group_map[i] != DIR_GROUP_NONE)
+				set->caller_bm[i >> 6] |= 1ull << (i & 63u);
+		}
+	}
 	ok = true;
 out:
 	kvfree(gents);
@@ -345,6 +354,7 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 	u32 i;
 
 	ix->group = set->group_map;
+	ix->caller_bm = set->caller_bm;
 	ix->wild_group = set->wild_group;
 	ix->ngroups = set->ngroups;
 	for (i = 0; i < set->ngpairs; i++) {

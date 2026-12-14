@@ -35,7 +35,9 @@ struct policy g_policy_empty = {
 		.cid = dummy_cid,
 		.tgt = dummy_tgt,
 		.mask_pool = dummy_mask_pool,
+		.caller_bm = g_policy_empty.caller_bm,
 		.wild = 0,
+		.ngroups = 0,
 		.nlines_mask = POLICY_MIN_LINES - 1,
 		.nprobe = POLICY_WAY,
 		.nmask_words = 1,
@@ -89,10 +91,13 @@ void policy_publish(struct policy *np)
 		WRITE_ONCE(g_uid_callers[w], g_uid_callers[w] | next_bm[w]);
 	smp_wmb();
 
+	memcpy(np->caller_bm, next_bm, sizeof(next_bm));
 	np->hot.cid = np->cid;
 	np->hot.tgt = np->tgt;
 	np->hot.mask_pool = np->mask_pool;
+	np->hot.caller_bm = np->caller_bm;
 	np->hot.wild = np->wild;
+	np->hot.ngroups = np->ncallers;
 	np->hot.nlines_mask = np->nlines - 1u;
 	np->hot.nprobe = np->nprobe;
 	np->hot.nmask_words = np->nmask_words;
