@@ -71,8 +71,9 @@ dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 		 const u8 **mask_bytes, u32 *mask_hash)
 {
 	const struct dir_index *ix;
+	const struct dir_slot *s, *safe;
 	const u8 *mptr;
-	u32 idx, hit, safe_idx, mhash;
+	u32 hit, mhash;
 
 	ix = rcu_dereference(g->idx);
 	if (unlikely(ix == NULL) || !test_bit(app, ix->callers))
@@ -83,18 +84,17 @@ dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 					  dir_tail8(last->name, last->len) :
 					  head8;
 
-		idx = dir_index_hidden(ix, app, last->hash, last->len, head8,
-				       tail8);
+		s = dir_index_hidden_slot(ix, app, last->hash, last->len, head8,
+					  tail8);
 	}
 	/*
-	 * Branchless mask selection: dir_index_build() always allocates at
-	 * least one slot in ix->mask, so reading [0] on miss keeps hit and
-	 * miss memory accesses identical.
+	 * Branchless mask selection directly from the matched 32-byte slot
+	 * (already in L1 cache on hit; &ix->slot[0] on miss).
 	 */
-	hit = (u32)(idx != DIR_HIT_NONE);
-	safe_idx = idx & (0u - hit);
-	mptr = READ_ONCE(ix->mask[safe_idx].ptr);
-	mhash = READ_ONCE(ix->mask[safe_idx].hash);
+	hit = (u32)(s != NULL);
+	safe = s != NULL ? s : &ix->slot[0];
+	mptr = READ_ONCE(safe->mask_ptr);
+	mhash = READ_ONCE(safe->mask_hash);
 	{
 		const unsigned long mask = 0ul - (unsigned long)hit;
 

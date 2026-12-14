@@ -59,34 +59,33 @@ static u32 dir_index_bits(u32 items)
 	return bits;
 }
 
-/* One item waiting for a slot: a pair key or a mask key, and its entry. */
-struct dir_item {
-	struct dir_key key;
-	u32 ent;
-};
-
-// Deduplicate @key into @items using open-addressed @used (item index + 1).
-static bool dir_item_add(struct dir_item *items, u32 *used, u32 cap, u32 *n,
-			 const struct dir_key *key, u32 ent)
+/* Insert one (key, mask_ptr, mask_hash, ent) slot using 2-bucket cuckoo kicks. */
+static bool dir_cuckoo_insert(struct dir_index *ix, struct dir_slot cur)
 {
-	const u32 mask = cap - 1u;
-	u32 pos = (u32)(key->w0 * 0x9e3779b97f4a7c15ull) & mask;
-	u32 i;
+	u32 kick;
 
-	for (i = 0; i < cap; i++) {
-		const u32 cur = used[pos];
+	for (kick = 0; kick < DIR_CUCKOO_KICKS; kick++) {
+		const u32 p1 = dir_index_pos1(ix, &cur.key);
+		const u32 p2 = dir_index_pos2(ix, &cur.key, p1);
+		struct dir_slot *s1 = &ix->slot[p1];
+		struct dir_slot *s2 = &ix->slot[p2];
+		struct dir_slot *dst;
+		struct dir_slot evicted;
 
-		if (cur == 0u) {
-			used[pos] = *n + 1u;
-			items[*n].key = *key;
-			items[*n].ent = ent;
-			(*n)++;
+		if (s1->ent == 0u ||
+		    (s1->key.w0 == cur.key.w0 && s1->key.w1 == cur.key.w1)) {
+			*s1 = cur;
 			return true;
 		}
-		if (items[cur - 1u].key.w0 == key->w0 &&
-		    items[cur - 1u].key.w1 == key->w1)
+		if (s2->ent == 0u ||
+		    (s2->key.w0 == cur.key.w0 && s2->key.w1 == cur.key.w1)) {
+			*s2 = cur;
 			return true;
-		pos = (pos + 1u) & mask;
+		}
+		dst = (kick & 1u) ? s2 : s1;
+		evicted = *dst;
+		*dst = cur;
+		cur = evicted;
 	}
 	return false;
 }
@@ -97,57 +96,21 @@ static bool dir_item_add(struct dir_item *items, u32 *used, u32 cap, u32 *n,
 #define DIR_FILL_FATAL (-1)
 
 /*
- * Lay @set out in @ix using ph_a1/ph_a2: dedupe all pair and mask keys, place
- * buckets via displacement search, and return DIR_FILL_OK / _RETRY / _FATAL.
+ * Lay @set out in @ix using 2-bucket cuckoo hashing with ph_a1/ph_a2.
  */
 static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 			  const struct dentry *parent)
 {
 	const u32 nent = set->nent;
-	const u32 npairs = dir_pair_count(set);
-	const u32 maxitems = npairs;
-	const u32 slots = 1u << ix->bits;
-	const u32 buckets = 1u << ix->bucket_bits;
-	u32 cap = 8u;
-	struct dir_item *items = NULL;
-	u32 *used = NULL; /* dedupe set, then the in-bucket stamp array */
-	u32 *counts = NULL, *cursor = NULL, *order = NULL, *tmp_pos = NULL;
-	u32 n = 0, i, b, gen = 0;
-	bool ok = false, fatal = false;
-
-	while (cap < maxitems * 2u && cap < (1u << 20))
-		cap <<= 1u;
-	/* slots <= maxitems / 0.6 < 2 * maxitems <= cap: the stamp array fits. */
-	if (slots > cap) {
-		fatal = true;
-		goto out;
-	}
-	items = kvzalloc((size_t)cap * sizeof(*items), GFP_KERNEL);
-	used = kvzalloc((size_t)cap * sizeof(u32), GFP_KERNEL);
-	counts = kvzalloc((size_t)buckets * sizeof(u32), GFP_KERNEL);
-	cursor = kvzalloc((size_t)buckets * sizeof(u32), GFP_KERNEL);
-	order = kvzalloc((size_t)(maxitems != 0u ? maxitems : 1u) * sizeof(u32),
-			 GFP_KERNEL);
-	tmp_pos =
-		kvzalloc((size_t)(maxitems != 0u ? maxitems : 1u) * sizeof(u32),
-			 GFP_KERNEL);
-	if (items == NULL || used == NULL || counts == NULL || cursor == NULL ||
-	    order == NULL || tmp_pos == NULL) {
-		fatal = true;
-		goto out;
-	}
+	u32 i;
 
 	for (i = 0; i < nent; i++) {
 		const struct dir_ent *e = &set->ent[i];
 		const u8 *name = set->arena + e->name_off;
 		const u8 *mask;
 
-		/*
-		 * The same pool the set took its mask from, asked the same way: same (hash, len), same
-		 * blob, so the index and the set never disagree about what M is.
-		 */
 		if (dir_mask_pool_get(set, (u32)e->hash, e->len, &mask) != 0)
-			goto out;
+			return DIR_FILL_FATAL;
 		ix->mask_len[i] = e->len;
 		ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);
 		ix->name_key[i] = dir_key_make(set->key0, set->key1,
@@ -158,9 +121,10 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		ix->mask[i].ptr = mask;
 	}
 	ix->has_wild = 0u;
+	memset(ix->callers, 0, DIR_CALLERS_BYTES);
 	for (i = 0; i < (1u << set->pair_bits); i++) {
 		const u32 pair = set->pair[i];
-		struct dir_key key;
+		struct dir_slot cur;
 		u32 app, ent;
 
 		if (pair == 0u)
@@ -168,116 +132,25 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		app = DIR_PAIR_APP(pair);
 		ent = DIR_PAIR_ENT(pair) - 1u;
 		if (ent >= nent)
-			goto out; /* the set disagrees with itself: no index */
+			return DIR_FILL_FATAL;
 		if (app == TOSYA_APP_SPAN) {
-			/*
-			 * Every caller's bit, because a caller-0 record answers every
-			 * caller: the query's test stays one test, and the wildcard key
-			 * is still the second lookup dir_index_hidden() makes.
-			 */
 			ix->has_wild = 1u;
 			memset(ix->callers, 0xff, DIR_CALLERS_BYTES);
 		} else {
 			__set_bit(app, ix->callers);
 		}
-		key = dir_pair_key(&ix->name_key[ent], app);
-		if (!dir_item_add(items, used, cap, &n, &key, ent + 1u))
-			goto out;
+		cur.key = dir_pair_key(&ix->name_key[ent], app);
+		cur.mask_ptr = ix->mask[ent].ptr;
+		cur.mask_hash = ix->mask[ent].hash;
+		cur.ent = ent + 1u;
+		if (!dir_cuckoo_insert(ix, cur))
+			return DIR_FILL_RETRY;
 	}
-	if (n == 0u) { /* an empty table is trivially perfect */
-		ok = true;
-		goto out;
-	}
-
-	memset(used, 0, (size_t)slots * sizeof(u32));
-	for (i = 0; i < n; i++)
-		counts[dir_index_bucket(ix, &items[i].key)]++;
-	for (b = 1; b < buckets; b++)
-		cursor[b] = cursor[b - 1u] + counts[b - 1u];
-	for (i = 0; i < n; i++) {
-		const u32 at = dir_index_bucket(ix, &items[i].key);
-
-		order[cursor[at]++] = i;
-	}
-	for (b = 0; b < buckets; b++) {
-		const u32 start = cursor[b] - counts[b];
-		const u32 end = cursor[b];
-		u32 d;
-
-		if (start == end) {
-			ix->disp[b] = 0u;
-			continue;
-		}
-		for (d = 0; d < DIR_DISP_TRIES; d++) {
-			u32 j, free = 1u;
-
-			gen++;
-			for (j = start; j < end; j++) {
-				const struct dir_item *it = &items[order[j]];
-				const u32 pos = dir_index_pos(ix, &it->key, d);
-
-				if (ix->slot[pos].ent != 0u ||
-				    used[pos] == gen) {
-					free = 0u;
-					break;
-				}
-				used[pos] = gen;
-				tmp_pos[j - start] = pos;
-			}
-			if (free == 0u)
-				continue;
-			for (j = start; j < end; j++) {
-				const struct dir_item *it = &items[order[j]];
-				const u32 pos = tmp_pos[j - start];
-
-				ix->slot[pos].key = it->key;
-				ix->slot[pos].ent = it->ent;
-			}
-			ix->disp[b] = d;
-			break;
-		}
-		if (d == DIR_DISP_TRIES)
-			goto out;
-	}
-	/* Ask every item for its slot exactly the way a query does. */
-	for (i = 0; i < n; i++) {
-		const struct dir_item *it = &items[i];
-		const u32 at = dir_index_bucket(ix, &it->key);
-		const u32 pos = dir_index_pos(ix, &it->key, ix->disp[at]);
-		const struct dir_slot *slot = &ix->slot[pos];
-
-		if (slot->ent != it->ent || slot->key.w0 != it->key.w0 ||
-		    slot->key.w1 != it->key.w1)
-			goto out;
-	}
-	if ((u64)n * DIR_LOAD_DEN > (u64)slots * DIR_LOAD_NUM)
-		goto out;
-	ok = true;
-out:
-	kvfree(tmp_pos);
-	kvfree(order);
-	kvfree(cursor);
-	kvfree(counts);
-	kvfree(used);
-	kvfree(items);
-	if (ok)
-		return DIR_FILL_OK;
-	return fatal ? DIR_FILL_FATAL : DIR_FILL_RETRY;
+	return DIR_FILL_OK;
 }
 
 /*
- * Build one parent's index of @set. Everything here runs at publication, never in
- * a query.
- *
- * The size starts from the number of items the table must hold -- every pair
- * plus every mask -- at a load of at most 3/5. At that size each of
- * DIR_PH_SEEDS seeds gets a full displacement pass; a pass that cannot place a
- * bucket is retried with another seed, and only when every seed fails does the
- * table grow by one bit and start again. A table that cannot be built at any
- * size -- or an allocation that fails -- leaves the parent with no index: every
- * name is answered by the filesystem there, which is the only alternative to
- * answering for all of them, and it is what makes the publication fail open
- * instead of half open.
+ * Build one parent's single-level 2-bucket cuckoo index of @set.
  */
 struct dir_index *dir_index_build(const struct dir_names *set,
 				  const struct dentry *parent)
@@ -292,27 +165,14 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 
 	for (bits = dir_index_bits(npairs); bits <= DIR_SLOT_BITS_MAX; bits++) {
 		const u32 slots = 1u << bits;
-		/* At least one bucket: bits >= 3, so slots / 4 >= 2. */
-		const u32 bucket_bits = bits > 3u ? bits - 2u : 1u;
-		const u32 buckets = 1u << bucket_bits;
-		const size_t disp = (size_t)buckets * sizeof(u32);
 		struct dir_index *ix;
 		u8 *p;
 		size_t total;
 		u32 seed;
 
-		/*
-		 * One allocation: the header, the perfect table, the cold path's
-		 * direct map, the caller bitmap, the displacements, and the
-		 * per-entry key and two hash arrays. A slot is the 128-bit key
-		 * itself, so a lookup compares two words and never reaches into
-		 * the set, and kvzalloc() leaves the bitmap and the direct map
-		 * zeroed, which is their "nothing here" state.
-		 */
-		total = sizeof(*ix) + 8u;
+		total = sizeof(*ix) + 32u;
 		total += (size_t)slots * sizeof(struct dir_slot) + 8u;
 		total += DIR_CALLERS_BYTES + 8u;
-		total += disp + 8u;
 		total += keys + 8u;
 		total += masks + 8u;
 		total += hashes + 8u;
@@ -320,13 +180,12 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL)
 			return NULL;
-		p = DIR_ALIGN((u8 *)ix + sizeof(*ix));
+		p = (u8 *)(((unsigned long)((u8 *)ix + sizeof(*ix)) + 31ul) &
+			   ~31ul);
 		ix->slot = (struct dir_slot *)p;
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(struct dir_slot));
 		ix->callers = (unsigned long *)p;
 		p = DIR_ALIGN(p + DIR_CALLERS_BYTES);
-		ix->disp = (u32 *)p;
-		p = DIR_ALIGN(p + disp);
 		ix->name_key = (struct dir_key *)p;
 		p = DIR_ALIGN(p + keys);
 		ix->mask = (struct dir_mask_val *)p;
@@ -338,9 +197,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		ix->key1 = set->key1;
 		ix->nent = nent;
 		ix->bits = bits;
-		ix->bucket_bits = bucket_bits;
-		ix->shift1 = 64u - bucket_bits;
-		ix->shift2 = 64u - bits;
+		ix->shift = 64u - bits;
 		ix->bytes = (u32)total;
 		for (seed = 0; seed < DIR_PH_SEEDS; seed++) {
 			int rc;
@@ -354,12 +211,9 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 				kvfree(ix);
 				return NULL;
 			}
-			/* Clear what the failed seed wrote before the next one. */
 			memset(ix->slot, 0,
 			       (size_t)slots * sizeof(struct dir_slot));
-			memset(ix->disp, 0, disp);
 		}
-		/* Every seed failed at this size: grow and start over. */
 		kvfree(ix);
 	}
 	return NULL;

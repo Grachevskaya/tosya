@@ -12,12 +12,12 @@ struct dir_ent {
 	u32 mask_hash; // precomputed hash(M)
 };
 
-/* Two-level perfect hash table parameters (kept <= 3/5 full). */
-#define DIR_LOAD_NUM 3u
-#define DIR_LOAD_DEN 5u
+/* Single-level 2-bucket cuckoo table parameters (kept <= 1/2 full). */
+#define DIR_LOAD_NUM 1u
+#define DIR_LOAD_DEN 2u
 #define DIR_SLOT_BITS_MIN 3u
 #define DIR_SLOT_BITS_MAX 20u
-#define DIR_DISP_TRIES 1024u
+#define DIR_CUCKOO_KICKS 64u
 #define DIR_PH_SEEDS 8u
 // Domain bit reserved for future key domains (unused now that masks are not indexed).
 #define DIR_CALLERS_BYTES \
@@ -49,10 +49,12 @@ struct dir_key {
 	u64 w1;
 };
 
+/* 32-byte slot (2 slots per 64-byte cache line) with inline mask_ptr/mask_hash. */
 struct dir_slot {
 	struct dir_key key;
+	const u8 *mask_ptr;
+	u32 mask_hash;
 	u32 ent; // entry index + 1, 0 = empty
-	u32 pad;
 };
 
 struct dir_mask_val {
@@ -62,10 +64,11 @@ struct dir_mask_val {
 };
 
 /*
- * Per-parent perfect hash index of the published set (single RCU allocation).
+ * Per-parent single-level 2-bucket cuckoo index (single RCU allocation).
  * Keyed by the VFS salted full_name_hash(parent, name) so fast-path queries
- * reuse nd->last.hash directly; @callers filters untagged/unlisted callers in
- * one bit test and @mask_slot direct-maps stored masks on the slow path.
+ * reuse nd->last.hash directly; @callers filters unlisted callers in one bit
+ * test and each 32-byte slot embeds mask_ptr + mask_hash to avoid a second
+ * dependent memory read on hit.
  */
 struct dir_index {
 	u64 key0;
@@ -74,14 +77,11 @@ struct dir_index {
 	u64 ph_a2;
 	u32 nent;
 	u32 bits;
-	u32 bucket_bits;
-	u32 shift1;
-	u32 shift2;
+	u32 shift;
 	u32 has_wild;
 	u32 bytes;
 	struct dir_slot *slot; // [1 << bits]
 	unsigned long *callers; // [BITS_TO_LONGS(TOSYA_APP_SPAN)]
-	u32 *disp; // [1 << bucket_bits]
 	struct dir_key *name_key; // [nent]
 	struct dir_mask_val *mask; // [nent] stored mask pointer + hash(M)
 	u32 *mask_len; // [nent]
@@ -248,56 +248,82 @@ static inline bool dir_index_caller(const struct dir_index *ix, u32 app)
 	return ix->has_wild != 0u;
 }
 
-static inline u32 dir_index_bucket(const struct dir_index *ix,
-				   const struct dir_key *key)
+static inline u32 dir_index_pos1(const struct dir_index *ix,
+				 const struct dir_key *key)
 {
-	return (u32)((key->w0 * ix->ph_a1) >> ix->shift1);
+	return (u32)((key->w0 * ix->ph_a1) >> ix->shift);
 }
 
-static inline u32 dir_index_pos(const struct dir_index *ix,
-				const struct dir_key *key, u32 disp)
+static inline u32 dir_index_pos2(const struct dir_index *ix,
+				 const struct dir_key *key, u32 p1)
 {
-	const u64 spread = (u64)disp | ((u64)disp << 32);
-	const u64 x = key->w0 ^ key->w1 ^ (key->w1 >> 29) ^ spread;
+	const u32 p2 = (u32)((key->w1 * ix->ph_a2) >> ix->shift);
 
-	return (u32)((x * ix->ph_a2) >> ix->shift2);
+	return p2 == p1 ? (p2 ^ 1u) : p2;
 }
 
-/* Branchless single-slot lookup; empty slots have ent == 0 -> DIR_HIT_NONE. */
+/* Branchless 2-bucket cuckoo lookup; returns matched slot or NULL. */
+static inline const struct dir_slot *
+dir_index_lookup_slot(const struct dir_index *ix, const struct dir_key *key)
+{
+	const u32 p1 = dir_index_pos1(ix, key);
+	const u32 p2 = dir_index_pos2(ix, key, p1);
+	const struct dir_slot *s1 = &ix->slot[p1];
+	const struct dir_slot *s2 = &ix->slot[p2];
+	const u64 d1 = (s1->key.w0 ^ key->w0) | (s1->key.w1 ^ key->w1);
+	const u64 d2 = (s2->key.w0 ^ key->w0) | (s2->key.w1 ^ key->w1);
+	const u32 h1 = (u32)(d1 == 0u) & (u32)(s1->ent != 0u);
+	const u32 h2 = (u32)(d2 == 0u) & (u32)(s2->ent != 0u);
+	const unsigned long m1 = 0ul - (unsigned long)h1;
+	const unsigned long m2 = 0ul - (unsigned long)h2;
+
+	return (const struct dir_slot *)(((unsigned long)s1 & m1) |
+					 ((unsigned long)s2 & m2));
+}
+
+/* Branchless slot index lookup; returns entry index or DIR_HIT_NONE. */
 static inline u32 dir_index_lookup(const struct dir_index *ix,
 				   const struct dir_key *key)
 {
-	const u32 b = dir_index_bucket(ix, key);
-	const u32 pos = dir_index_pos(ix, key, ix->disp[b]);
-	const struct dir_slot *slot = &ix->slot[pos];
-	const u64 diff = (slot->key.w0 ^ key->w0) | (slot->key.w1 ^ key->w1);
-	const u32 same = (u32)(diff == 0u);
+	const struct dir_slot *s = dir_index_lookup_slot(ix, key);
 
-	return (slot->ent - 1u) | (0u - (same ^ 1u));
+	return s != NULL ? s->ent - 1u : DIR_HIT_NONE;
+}
+
+/* Return matched slot for (@app, name), or NULL. */
+static inline const struct dir_slot *
+dir_index_hidden_slot(const struct dir_index *ix, u32 app, u32 hash, u32 len,
+		      u64 head8, u64 tail8)
+{
+	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
+	struct dir_key name, key;
+	const struct dir_slot *hit;
+
+	if (!dir_index_caller(ix, own_app))
+		return NULL;
+	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
+	key = dir_pair_key(&name, own_app);
+	hit = dir_index_lookup_slot(ix, &key);
+
+	if (ix->has_wild != 0u && own_app != TOSYA_APP_SPAN) {
+		const struct dir_key wild = dir_pair_key(&name, TOSYA_APP_SPAN);
+		const struct dir_slot *w = dir_index_lookup_slot(ix, &wild);
+		const unsigned long use = 0ul - (unsigned long)(w != NULL);
+
+		hit = (const struct dir_slot *)(((unsigned long)hit & ~use) |
+						((unsigned long)w & use));
+	}
+	return hit;
 }
 
 /* Return hidden entry index for (@app, name), or DIR_HIT_NONE. */
 static inline u32 dir_index_hidden(const struct dir_index *ix, u32 app,
 				   u32 hash, u32 len, u64 head8, u64 tail8)
 {
-	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
-	struct dir_key name, key;
-	u32 hit;
+	const struct dir_slot *s =
+		dir_index_hidden_slot(ix, app, hash, len, head8, tail8);
 
-	if (!dir_index_caller(ix, own_app))
-		return DIR_HIT_NONE;
-	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
-	key = dir_pair_key(&name, own_app);
-	hit = dir_index_lookup(ix, &key);
-
-	if (ix->has_wild != 0u && own_app != TOSYA_APP_SPAN) {
-		const struct dir_key wild = dir_pair_key(&name, TOSYA_APP_SPAN);
-		const u32 w = dir_index_lookup(ix, &wild);
-		const u32 use = 0u - (u32)(w != DIR_HIT_NONE);
-
-		hit = (hit & ~use) | (w & use);
-	}
-	return hit;
+	return s != NULL ? s->ent - 1u : DIR_HIT_NONE;
 }
 
 void dir_index_free(struct dir_index *ix);
