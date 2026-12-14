@@ -25,7 +25,7 @@
 #include "callsite.h"
 #include "kaux.h"
 
-extern struct dir_guard g_dir_pool[];
+extern char g_dir_pool[];
 extern unsigned long g_dir_pool_bytes;
 
 enum {
@@ -37,38 +37,44 @@ enum {
 	HOOK_COUNT,
 };
 
-static struct user_struct *tosya_find_user_hook(kuid_t uid);
-static int tosya_commit_creds_hook(struct cred *new);
-static struct dentry *tosya_lookup_fast_hook(void *nd, void *a1, void *a2);
-static void tosya_unlock_inode_hook(struct inode *inode);
-static void tosya_evict_hook(struct inode *inode);
+extern struct user_struct *tosya_find_user_asm(kuid_t uid);
+extern int tosya_commit_creds_asm(struct cred *new);
+extern struct dentry *tosya_lookup_fast_asm(void *nd, void *a1, void *a2);
+extern void tosya_unlock_inode_asm(struct inode *inode);
+extern void tosya_evict_asm(struct inode *inode);
+
+struct user_struct *tosya_find_user_slow(kuid_t uid);
+int tosya_commit_creds_slow(struct cred *new);
+struct dentry *tosya_lookup_fast_slow(void *nd, void *a1, void *a2);
+void tosya_unlock_inode_slow(struct inode *inode);
+void tosya_evict_slow(struct inode *inode);
 
 static const char *const g_commit_creds_callers[] = {
 	"__sys_setuid", "__sys_setreuid", "__sys_setresuid", "__sys_setfsuid",
 	NULL,
 };
 
-static struct tosya_callsite_hook g_hooks[HOOK_COUNT] = {
+struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_FIND_USER] = {
 		.name = "find_user",
-		.hook = (unsigned long)tosya_find_user_hook,
+		.hook = (unsigned long)tosya_find_user_asm,
 	},
 	[HOOK_COMMIT_CREDS] = {
 		.name = "commit_creds",
 		.callers = g_commit_creds_callers,
-		.hook = (unsigned long)tosya_commit_creds_hook,
+		.hook = (unsigned long)tosya_commit_creds_asm,
 	},
 	[HOOK_LOOKUP_FAST] = {
 		.name = "lookup_fast",
-		.hook = (unsigned long)tosya_lookup_fast_hook,
+		.hook = (unsigned long)tosya_lookup_fast_asm,
 	},
 	[HOOK_UNLOCK_NEW_INODE] = {
 		.name = "unlock_new_inode",
-		.hook = (unsigned long)tosya_unlock_inode_hook,
+		.hook = (unsigned long)tosya_unlock_inode_asm,
 	},
 	[HOOK_EVICT] = {
 		.name = "evict",
-		.hook = (unsigned long)tosya_evict_hook,
+		.hook = (unsigned long)tosya_evict_asm,
 	},
 };
 
@@ -77,14 +83,14 @@ typedef int (*commit_creds_fn)(struct cred *);
 typedef struct dentry *(*lookup_fast_fn)(void *, void *, void *);
 typedef void (*inode_fn)(struct inode *);
 
-__attribute__((hot)) static noinline struct user_struct *__nocfi
-tosya_find_user_hook(kuid_t uid)
+noinline __used struct user_struct *__nocfi tosya_find_user_slow(kuid_t uid)
 {
 	const u32 replacement = policy_query((u32)__kuid_val(uid));
 	const u32 query =
 		(u32)tosya_select(replacement, __kuid_val(uid), replacement);
 	struct user_struct *real =
-		((find_user_fn)g_hooks[HOOK_FIND_USER].orig)(KUIDT_INIT(query));
+		((find_user_fn)tosya_hooks_table[HOOK_FIND_USER].orig)(
+			KUIDT_INIT(query));
 	struct user_struct *drop =
 		(struct user_struct *)(unsigned long)tosya_select(
 			(unsigned long)real, 0, replacement);
@@ -96,19 +102,16 @@ tosya_find_user_hook(kuid_t uid)
 	return real;
 }
 
-__attribute__((hot)) static noinline int __nocfi
-tosya_commit_creds_hook(struct cred *new)
+noinline __used int __nocfi tosya_commit_creds_slow(struct cred *new)
 {
 	u32 before, after;
 	bool interesting;
 	int ret;
 
-	if (likely(tosya_tag_app() != 0))
-		return ((commit_creds_fn)g_hooks[HOOK_COMMIT_CREDS].orig)(new);
 	before = (u32)__kuid_val(current_fsuid());
 	after = (u32)__kuid_val(new->fsuid);
 	interesting = before == 0 || (before % 100000u) >= TOSYA_APP_MIN;
-	ret = ((commit_creds_fn)g_hooks[HOOK_COMMIT_CREDS].orig)(new);
+	ret = ((commit_creds_fn)tosya_hooks_table[HOOK_COMMIT_CREDS].orig)(new);
 	if (ret == 0 && interesting && after >= TOSYA_APP_MIN &&
 	    (after % 100000u) >= TOSYA_APP_MIN) {
 		tosya_tag_adopt(before, after);
@@ -245,66 +248,229 @@ confirmed:
 
 static u32 g_nd_last_off;
 
-__attribute__((hot)) static noinline struct dentry *__nocfi
-tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
+noinline __used struct dentry *__nocfi tosya_lookup_fast_slow(void *nd,
+							      void *a1,
+							      void *a2)
 {
-	const u32 tag = tosya_tag_app();
-	const u32 app = tag - 1u;
+	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
+	struct inode *dir = d_backing_inode(parent);
+	const struct inode_operations *iop = dir ? READ_ONCE(dir->i_op) : NULL;
 
-	if (unlikely(tag != 0u && app < TOSYA_APP_SPAN &&
-		     tosya_caller_active(g_dir_callers, app))) {
-		struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
-		struct inode *dir = d_backing_inode(parent);
-		const struct inode_operations *iop =
-			dir ? READ_ONCE(dir->i_op) : NULL;
-
-		if (unlikely((unsigned long)iop - (unsigned long)g_dir_pool <
-			     READ_ONCE(g_dir_pool_bytes)))
-			tosya_dir_walk_qstr(
-				(struct dir_guard *)iop,
-				(struct qstr *)((u8 *)nd + g_nd_last_off));
-	}
-	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
+	if (likely((unsigned long)iop - (unsigned long)g_dir_pool <
+		   READ_ONCE(g_dir_pool_bytes)))
+		tosya_dir_walk_qstr((struct dir_guard *)iop,
+				    (struct qstr *)((u8 *)nd + g_nd_last_off));
+	return ((lookup_fast_fn)tosya_hooks_table[HOOK_LOOKUP_FAST].orig)(
+		nd, a1, a2);
 }
 
-__attribute__((hot)) static noinline void __nocfi
-tosya_unlock_inode_hook(struct inode *inode)
+noinline __used void __nocfi tosya_unlock_inode_slow(struct inode *inode)
 {
-	((inode_fn)g_hooks[HOOK_UNLOCK_NEW_INODE].orig)(inode);
-	if (unlikely(S_ISREG(inode->i_mode) &&
-		     tosya_shadow_dev_match(inode->i_sb->s_dev)))
-		tosya_apk_shadow_apply(inode);
+	((inode_fn)tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].orig)(inode);
+	tosya_apk_shadow_apply(inode);
 }
 
-__attribute__((hot)) static noinline void __nocfi
-tosya_evict_hook(struct inode *inode)
+noinline __used void __nocfi tosya_evict_slow(struct inode *inode)
 {
-	const struct file_operations *op = READ_ONCE(inode->i_fop);
+	tosya_apk_shadow_reclaim(inode);
+	((inode_fn)tosya_hooks_table[HOOK_EVICT].orig)(inode);
+}
 
-	if (unlikely(op != NULL && op->open == tosya_shadow_open))
-		tosya_apk_shadow_reclaim(inode);
-	((inode_fn)g_hooks[HOOK_EVICT].orig)(inode);
+/*
+ * Emit zero-stack, zero-PAC ARM64 assembly fast-path stubs into .text.hot
+ * using exact compile-time KMI struct offsets. Each stub uses only x9..x16,
+ * starts with "bti c" (valid for direct BL and veneer BR x16), and tail-calls
+ * the original kernel symbol via "br x16" (valid BTI c / PACIASP target)
+ * without touching sp, x29, x30, or x18 (SCS).
+ */
+static inline void tosya_emit_asm_hooks(void)
+{
+	BUILD_BUG_ON(offsetof(struct task_struct, thread_info) != 0);
+	BUILD_BUG_ON(offsetof(struct thread_info, flags) != 0);
+	BUILD_BUG_ON(sizeof(dev_t) != 4);
+	BUILD_BUG_ON(TOSYA_APP_MIN != 10000u || TOSYA_APP_SPAN != 10000u);
+	BUILD_BUG_ON(TOSYA_SHADOW_DEV_MAX != 4u);
+
+	asm volatile(
+		".pushsection .text.hot, \"ax\", @progbits\n\t"
+		".balign 16\n\t"
+		".global tosya_commit_creds_asm\n\t"
+		".type tosya_commit_creds_asm, %%function\n"
+		"tosya_commit_creds_asm:\n\t"
+		"bti c\n\t"
+		"mrs x9, sp_el0\n\t"
+		"ldr x9, [x9]\n\t"
+		"ubfx x9, x9, #40, #14\n\t"
+		"cbz x9, tosya_commit_creds_slow\n\t"
+		"adrp x16, tosya_hooks_table\n\t"
+		"add x16, x16, :lo12:tosya_hooks_table\n\t"
+		"ldr x16, [x16, #%c[off_orig_cc]]\n\t"
+		"br x16\n\t"
+		".size tosya_commit_creds_asm, . - tosya_commit_creds_asm\n\t"
+
+		".balign 16\n\t"
+		".global tosya_find_user_asm\n\t"
+		".type tosya_find_user_asm, %%function\n"
+		"tosya_find_user_asm:\n\t"
+		"bti c\n\t"
+		"mrs x9, sp_el0\n\t"
+		"ldr x9, [x9]\n\t"
+		"ubfx x9, x9, #40, #14\n\t"
+		"cbz x9, tosya_find_user_slow\n\t"
+		"mov w11, #10000\n\t"
+		"cmp w0, w11\n\t"
+		"b.lo 1f\n\t"
+		"sub w10, w9, #1\n\t"
+		"cmp w10, w11\n\t"
+		"b.hs 1f\n\t"
+		"adrp x11, g_uid_callers\n\t"
+		"add x11, x11, :lo12:g_uid_callers\n\t"
+		"lsr x12, x10, #6\n\t"
+		"ldr x11, [x11, x12, lsl #3]\n\t"
+		"lsr x11, x11, x10\n\t"
+		"tbnz x11, #0, tosya_find_user_slow\n"
+		"1:\n\t"
+		"adrp x16, tosya_hooks_table\n\t"
+		"add x16, x16, :lo12:tosya_hooks_table\n\t"
+		"ldr x16, [x16, #%c[off_orig_fu]]\n\t"
+		"br x16\n\t"
+		".size tosya_find_user_asm, . - tosya_find_user_asm\n\t"
+
+		".balign 16\n\t"
+		".global tosya_lookup_fast_asm\n\t"
+		".type tosya_lookup_fast_asm, %%function\n"
+		"tosya_lookup_fast_asm:\n\t"
+		"bti c\n\t"
+		"mrs x9, sp_el0\n\t"
+		"ldr x9, [x9]\n\t"
+		"ubfx x9, x9, #40, #14\n\t"
+		"cbz x9, 2f\n\t"
+		"sub w10, w9, #1\n\t"
+		"mov w11, #10000\n\t"
+		"cmp w10, w11\n\t"
+		"b.hs 2f\n\t"
+		"adrp x11, g_dir_callers\n\t"
+		"add x11, x11, :lo12:g_dir_callers\n\t"
+		"lsr x12, x10, #6\n\t"
+		"ldr x11, [x11, x12, lsl #3]\n\t"
+		"lsr x11, x11, x10\n\t"
+		"tbz x11, #0, 2f\n\t"
+		"ldr x11, [x0, #8]\n\t"
+		"cbz x11, 2f\n\t"
+		"ldr x12, [x11, #%c[off_d_inode]]\n\t"
+		"cbz x12, 2f\n\t"
+		"ldr x13, [x12, #%c[off_i_op]]\n\t"
+		"adrp x14, g_dir_pool\n\t"
+		"add x14, x14, :lo12:g_dir_pool\n\t"
+		"sub x13, x13, x14\n\t"
+		"adrp x15, g_dir_pool_bytes\n\t"
+		"ldr x15, [x15, :lo12:g_dir_pool_bytes]\n\t"
+		"cmp x13, x15\n\t"
+		"b.lo tosya_lookup_fast_slow\n"
+		"2:\n\t"
+		"adrp x16, tosya_hooks_table\n\t"
+		"add x16, x16, :lo12:tosya_hooks_table\n\t"
+		"ldr x16, [x16, #%c[off_orig_lf]]\n\t"
+		"br x16\n\t"
+		".size tosya_lookup_fast_asm, . - tosya_lookup_fast_asm\n\t"
+
+		".balign 16\n\t"
+		".global tosya_evict_asm\n\t"
+		".type tosya_evict_asm, %%function\n"
+		"tosya_evict_asm:\n\t"
+		"bti c\n\t"
+		"ldr x9, [x0, #%c[off_i_fop]]\n\t"
+		"cbz x9, 3f\n\t"
+		"ldr x10, [x9, #%c[off_fop_open]]\n\t"
+		"adrp x11, tosya_shadow_open\n\t"
+		"add x11, x11, :lo12:tosya_shadow_open\n\t"
+		"cmp x10, x11\n\t"
+		"b.eq tosya_evict_slow\n"
+		"3:\n\t"
+		"adrp x16, tosya_hooks_table\n\t"
+		"add x16, x16, :lo12:tosya_hooks_table\n\t"
+		"ldr x16, [x16, #%c[off_orig_ev]]\n\t"
+		"br x16\n\t"
+		".size tosya_evict_asm, . - tosya_evict_asm\n\t"
+
+		".balign 16\n\t"
+		".global tosya_unlock_inode_asm\n\t"
+		".type tosya_unlock_inode_asm, %%function\n"
+		"tosya_unlock_inode_asm:\n\t"
+		"bti c\n\t"
+		"ldrh w9, [x0, #%c[off_i_mode]]\n\t"
+		"and w9, w9, #0xf000\n\t"
+		"cmp w9, #0x8000\n\t"
+		"b.ne 5f\n\t"
+		"adrp x10, g_shadow_dev_n\n\t"
+		"ldr w11, [x10, :lo12:g_shadow_dev_n]\n\t"
+		"cbz w11, 5f\n\t"
+		"cmp w11, #4\n\t"
+		"b.hi tosya_unlock_inode_slow\n\t"
+		"ldr x12, [x0, #%c[off_i_sb]]\n\t"
+		"ldr w12, [x12, #%c[off_sb_dev]]\n\t"
+		"adrp x13, g_shadow_devs\n\t"
+		"add x13, x13, :lo12:g_shadow_devs\n"
+		"4:\n\t"
+		"ldr w14, [x13], #4\n\t"
+		"cmp w14, w12\n\t"
+		"b.eq tosya_unlock_inode_slow\n\t"
+		"subs w11, w11, #1\n\t"
+		"b.ne 4b\n"
+		"5:\n\t"
+		"adrp x16, tosya_hooks_table\n\t"
+		"add x16, x16, :lo12:tosya_hooks_table\n\t"
+		"ldr x16, [x16, #%c[off_orig_ui]]\n\t"
+		"br x16\n\t"
+		".size tosya_unlock_inode_asm, . - tosya_unlock_inode_asm\n\t"
+		".popsection\n\t"
+		:
+		: [off_orig_fu] "i"(HOOK_FIND_USER *
+					    sizeof(struct tosya_callsite_hook) +
+				    offsetof(struct tosya_callsite_hook, orig)),
+		  [off_orig_cc] "i"(HOOK_COMMIT_CREDS *
+					    sizeof(struct tosya_callsite_hook) +
+				    offsetof(struct tosya_callsite_hook, orig)),
+		  [off_orig_lf] "i"(HOOK_LOOKUP_FAST *
+					    sizeof(struct tosya_callsite_hook) +
+				    offsetof(struct tosya_callsite_hook, orig)),
+		  [off_orig_ui] "i"(HOOK_UNLOCK_NEW_INODE *
+					    sizeof(struct tosya_callsite_hook) +
+				    offsetof(struct tosya_callsite_hook, orig)),
+		  [off_orig_ev] "i"(HOOK_EVICT *
+					    sizeof(struct tosya_callsite_hook) +
+				    offsetof(struct tosya_callsite_hook, orig)),
+		  [off_d_inode] "i"(offsetof(struct dentry, d_inode)),
+		  [off_i_op] "i"(offsetof(struct inode, i_op)),
+		  [off_i_fop] "i"(offsetof(struct inode, i_fop)),
+		  [off_fop_open] "i"(offsetof(struct file_operations, open)),
+		  [off_i_mode] "i"(offsetof(struct inode, i_mode)),
+		  [off_i_sb] "i"(offsetof(struct inode, i_sb)),
+		  [off_sb_dev] "i"(offsetof(struct super_block, s_dev)));
 }
 
 int hooks_install(void)
 {
 	int installed;
 
+	tosya_emit_asm_hooks();
+
 	if (tosya_patch_init())
 		return 0;
 
 	if (!tosya_nd_last_offset(&g_nd_last_off)) {
 		pr_warn("tosya: lookup_fast's nameidata layout cannot be confirmed; the walk is not filtered\n");
-		g_hooks[HOOK_LOOKUP_FAST].hook = 0;
+		tosya_hooks_table[HOOK_LOOKUP_FAST].hook = 0;
 	}
 
-	installed = tosya_callsite_install_all(g_hooks, ARRAY_SIZE(g_hooks));
+	installed = tosya_callsite_install_all(tosya_hooks_table,
+					       ARRAY_SIZE(tosya_hooks_table));
 	if (installed < 0) {
 		tosya_status_note(installed);
 		return 0;
 	}
 
-	if (g_hooks[HOOK_FIND_USER].patched > 0) {
+	if (tosya_hooks_table[HOOK_FIND_USER].patched > 0) {
 		tosya_status_set_uid_tier("callsite find_user");
 	} else {
 		tosya_status_set_uid_tier(NULL);
@@ -312,7 +478,7 @@ int hooks_install(void)
 		pr_err("tosya: find_user callsite hook did not install\n");
 	}
 
-	if (g_hooks[HOOK_COMMIT_CREDS].patched > 0) {
+	if (tosya_hooks_table[HOOK_COMMIT_CREDS].patched > 0) {
 		tosya_status_set_setuid_tier("callsite commit_creds");
 	} else {
 		tosya_status_set_setuid_tier(NULL);
@@ -320,15 +486,15 @@ int hooks_install(void)
 		pr_err("tosya: commit_creds callsite hook did not install\n");
 	}
 
-	if (g_hooks[HOOK_LOOKUP_FAST].patched == 0)
+	if (tosya_hooks_table[HOOK_LOOKUP_FAST].patched == 0)
 		pr_warn("tosya: the fast walk is not filtered\n");
-	if (g_hooks[HOOK_UNLOCK_NEW_INODE].patched == 0)
+	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched == 0)
 		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
-	if (g_hooks[HOOK_EVICT].patched == 0)
+	if (tosya_hooks_table[HOOK_EVICT].patched == 0)
 		pr_warn("tosya: the inode reclaim hook is not in place; records are never given back\n");
 
-	if (g_hooks[HOOK_FIND_USER].patched == 0 &&
-	    g_hooks[HOOK_COMMIT_CREDS].patched == 0)
+	if (tosya_hooks_table[HOOK_FIND_USER].patched == 0 &&
+	    tosya_hooks_table[HOOK_COMMIT_CREDS].patched == 0)
 		return 0;
 
 	tosya_tag_prime();
