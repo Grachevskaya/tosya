@@ -22,6 +22,7 @@
 
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
 struct dir_names __rcu *g_dir_names;
+u64 g_dir_callers[(TOSYA_APP_SPAN + 63u) / 64u];
 
 /* Per-filesystem i_op copies (contiguous array so dir_iop_is_ours() is one range check). */
 struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
@@ -549,6 +550,8 @@ int dir_stage_add(u32 app, const u8 *name, u32 len)
 int dir_names_apply(void)
 {
 	struct dir_names *s, *old;
+	static u64 next_bm[(TOSYA_APP_SPAN + 63u) / 64u];
+	u32 i, slots;
 
 	down_write(&g_dir_sem);
 	mutex_lock(&g_dir_lock);
@@ -558,10 +561,30 @@ int dir_names_apply(void)
 		up_write(&g_dir_sem);
 		return -ENOMEM;
 	}
+	memset(next_bm, 0, sizeof(next_bm));
+	slots = 1u << s->pair_bits;
+	for (i = 0; i < slots; i++) {
+		const u32 pair = s->pair[i];
+		u32 app;
+
+		if (pair == 0u)
+			continue;
+		app = DIR_PAIR_APP(pair);
+		if (app == TOSYA_APP_SPAN) {
+			memset(next_bm, 0xff, sizeof(next_bm));
+			break;
+		}
+		if (app < TOSYA_APP_SPAN)
+			next_bm[app >> 6] |= 1ull << (app & 63u);
+	}
+	for (i = 0; i < (TOSYA_APP_SPAN + 63u) / 64u; i++)
+		WRITE_ONCE(g_dir_callers[i], g_dir_callers[i] | next_bm[i]);
 	old = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, s);
 	dir_guards_index(s);
+	for (i = 0; i < (TOSYA_APP_SPAN + 63u) / 64u; i++)
+		WRITE_ONCE(g_dir_callers[i], next_bm[i]);
 	if (old != NULL)
 		kvfree_rcu(old, rcu);
 	mutex_unlock(&g_dir_lock);
@@ -602,6 +625,8 @@ void dir_guard_remove_all(void)
 	 * reader can still be inside a record.
 	 */
 	synchronize_rcu();
+	for (i = 0; i < (TOSYA_APP_SPAN + 63u) / 64u; i++)
+		WRITE_ONCE(g_dir_callers[i], 0);
 	for (i = 0; i < n; i++) {
 		struct dir_guard *g = READ_ONCE(g_dir_guard[i]);
 

@@ -61,6 +61,7 @@ static inline bool tosya_package_name_ok(const u8 *name, u32 len)
 #define POLICY_ID_NONE 0xffffffffu
 #define POLICY_APP_ID_MIN 10000u
 #define POLICY_APP_ID_SPAN 10000u
+#define TOSYA_CALLER_LONGS ((POLICY_APP_ID_SPAN + 63u) / 64u)
 #define POLICY_WILD_FLAG (1u << 15)
 
 struct uid_pair { // 8 bytes; POLICY_WAY fill one cache line
@@ -181,6 +182,13 @@ struct policy_hot {
 struct policy;
 
 extern struct policy *g_pol __rcu;
+extern u64 g_uid_callers[TOSYA_CALLER_LONGS];
+extern u64 g_dir_callers[TOSYA_CALLER_LONGS];
+
+static __always_inline bool tosya_caller_active(const u64 *bm, u32 app)
+{
+	return ((READ_ONCE(bm[app >> 6]) >> (app & 63u)) & 1ull) != 0ull;
+}
 
 /* Requires an RCU-pinned policy snapshot; cid must be read from that same snapshot. */
 u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot, u32 cid);
@@ -232,6 +240,9 @@ static __always_inline u32 policy_query(uid_t target)
 		return 0;
 	}
 	if (unlikely((u32)target < POLICY_APP_ID_MIN))
+		return 0;
+	if (likely(app < POLICY_APP_ID_SPAN &&
+		   !tosya_caller_active(g_uid_callers, app)))
 		return 0;
 	if (likely((u32)target < 100000u)) {
 		if ((u32)target == app + POLICY_APP_ID_MIN)

@@ -49,6 +49,7 @@ struct policy g_policy_empty = {
 };
 
 struct policy *g_pol __rcu = &g_policy_empty;
+u64 g_uid_callers[TOSYA_CALLER_LONGS];
 
 static void policy_release(struct policy *p)
 {
@@ -63,6 +64,30 @@ static void policy_release(struct policy *p)
 void policy_publish(struct policy *np)
 {
 	struct policy *old;
+	u64 next_bm[TOSYA_CALLER_LONGS];
+	u32 w, i;
+
+	if (np->wild != 0u) {
+		for (w = 0; w < TOSYA_CALLER_LONGS; w++)
+			next_bm[w] = ~0ull;
+	} else {
+		for (w = 0; w < TOSYA_CALLER_LONGS; w++) {
+			u64 bits = 0;
+			const u32 base = w << 6;
+
+			for (i = 0; i < 64u && base + i < POLICY_APP_ID_SPAN;
+			     i++) {
+				if (np->cid[base + i] != 0xffffu)
+					bits |= 1ull << i;
+			}
+			next_bm[w] = bits;
+		}
+	}
+
+	/* Make newly active callers visible before publishing @np. */
+	for (w = 0; w < TOSYA_CALLER_LONGS; w++)
+		WRITE_ONCE(g_uid_callers[w], g_uid_callers[w] | next_bm[w]);
+	smp_wmb();
 
 	np->hot.cid = np->cid;
 	np->hot.tgt = np->tgt;
@@ -73,6 +98,8 @@ void policy_publish(struct policy *np)
 	np->hot.nmask_words = np->nmask_words;
 	old = xchg(&g_pol, np);
 	synchronize_rcu();
+	for (w = 0; w < TOSYA_CALLER_LONGS; w++)
+		WRITE_ONCE(g_uid_callers[w], next_bm[w]);
 	policy_release(old);
 }
 

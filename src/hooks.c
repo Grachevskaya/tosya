@@ -248,15 +248,21 @@ static u32 g_nd_last_off;
 __attribute__((hot)) static noinline struct dentry *__nocfi
 tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
 {
-	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
-	struct inode *dir = d_backing_inode(parent);
-	const struct inode_operations *iop = dir ? READ_ONCE(dir->i_op) : NULL;
+	const u32 tag = tosya_tag_app();
+	const u32 app = tag - 1u;
 
-	if (unlikely(iop >= &g_dir_iop[0] &&
-		     iop < &g_dir_iop[READ_ONCE(g_dir_fs)] &&
-		     tosya_tag_app() != 0u))
-		tosya_dir_walk_qstr(dir,
-				    (struct qstr *)((u8 *)nd + g_nd_last_off));
+	if (unlikely(tag != 0u && app < TOSYA_APP_SPAN &&
+		     tosya_caller_active(g_dir_callers, app))) {
+		struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
+		struct inode *dir = d_backing_inode(parent);
+		const struct inode_operations *iop =
+			dir ? READ_ONCE(dir->i_op) : NULL;
+
+		if (unlikely(iop >= &g_dir_iop[0] &&
+			     iop < &g_dir_iop[READ_ONCE(g_dir_fs)]))
+			tosya_dir_walk_qstr(
+				dir, (struct qstr *)((u8 *)nd + g_nd_last_off));
+	}
 	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
 }
 
