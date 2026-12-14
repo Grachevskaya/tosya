@@ -76,7 +76,7 @@ dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
 	u32 hit, mhash;
 
 	ix = rcu_dereference(g->idx);
-	if (unlikely(ix == NULL) || !test_bit(app, ix->callers))
+	if (unlikely(ix == NULL) || ix->group[app] == DIR_GROUP_NONE)
 		return false;
 	{
 		const u64 head8 = dir_head8(last->name, last->len);

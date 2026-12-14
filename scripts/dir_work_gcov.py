@@ -23,7 +23,6 @@ WANTED = (
     ("hash_calls", "u64 h = 0xcbf29ce484222325ull;", 1),
     ("hash_iters", "while (len--)", 1),
     ("hidden_calls", "dir_index_hidden_slot(const struct dir_index *ix,", 1),
-    ("wild_branch", "if (ix->has_wild != 0u &&", 1),
     ("slot_reads", "const struct dir_slot *s1 = &ix->slot[p1];", 1),
     ("key_compares", "const u32 h1 = (u32)(d1 == 0u) & (u32)(s1->ent != 0u);",
      1),
@@ -33,7 +32,7 @@ WANTED = (
     ("index_build_calls", "struct dir_index *dir_index_build(", 1),
     ("index_publish_calls", "ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);", 1),
     ("pool_check", "if (off >= READ_ONCE(g_dir_pool_bytes))", 1),
-    ("caller_gate", "if (!dir_index_caller(ix, own_app))", 1),
+    ("caller_gate", "if (grp == DIR_GROUP_NONE)", 1),
 )
 
 

@@ -19,9 +19,9 @@ struct dir_ent {
 #define DIR_SLOT_BITS_MAX 20u
 #define DIR_CUCKOO_KICKS 64u
 #define DIR_PH_SEEDS 8u
-// Domain bit reserved for future key domains (unused now that masks are not indexed).
-#define DIR_CALLERS_BYTES \
-	(BITS_TO_LONGS(TOSYA_APP_SPAN) * sizeof(unsigned long))
+/* Group id for callers with no directory hiding rules. */
+#define DIR_GROUP_NONE 0xffffu
+#define DIR_GROUPS_BYTES (TOSYA_APP_SPAN * sizeof(u16))
 
 // Packed pair slot: upper 16 bits = app id, lower 16 bits = entry index + 1 (0 = empty).
 #define DIR_PAIR_APP(slot) ((slot) >> 16)
@@ -78,10 +78,11 @@ struct dir_index {
 	u32 nent;
 	u32 bits;
 	u32 shift;
-	u32 has_wild;
 	u32 bytes;
+	u16 wild_group; // group id for caller-0 wildcard rules, or DIR_GROUP_NONE
+	u16 ngroups;
 	struct dir_slot *slot; // [1 << bits]
-	unsigned long *callers; // [BITS_TO_LONGS(TOSYA_APP_SPAN)]
+	u16 *group; // [TOSYA_APP_SPAN] caller app -> deduplicated rule-set group id
 	struct dir_key *name_key; // [nent]
 	struct dir_mask_val *mask; // [nent] stored mask pointer + hash(M)
 	u32 *mask_len; // [nent]
@@ -244,8 +245,8 @@ u32 dir_pair_hash(u32 app, u64 hash, u32 len);
 static inline bool dir_index_caller(const struct dir_index *ix, u32 app)
 {
 	if (app < TOSYA_APP_SPAN)
-		return test_bit(app, ix->callers) != 0;
-	return ix->has_wild != 0u;
+		return ix->group[app] != DIR_GROUP_NONE;
+	return ix->wild_group != DIR_GROUP_NONE;
 }
 
 static inline u32 dir_index_pos1(const struct dir_index *ix,
@@ -295,25 +296,15 @@ static inline const struct dir_slot *
 dir_index_hidden_slot(const struct dir_index *ix, u32 app, u32 hash, u32 len,
 		      u64 head8, u64 tail8)
 {
-	const u32 own_app = app < TOSYA_APP_SPAN ? app : TOSYA_APP_SPAN;
+	const u16 grp = (app < TOSYA_APP_SPAN) ? ix->group[app] :
+						 ix->wild_group;
 	struct dir_key name, key;
-	const struct dir_slot *hit;
 
-	if (!dir_index_caller(ix, own_app))
+	if (grp == DIR_GROUP_NONE)
 		return NULL;
 	name = dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
-	key = dir_pair_key(&name, own_app);
-	hit = dir_index_lookup_slot(ix, &key);
-
-	if (ix->has_wild != 0u && own_app != TOSYA_APP_SPAN) {
-		const struct dir_key wild = dir_pair_key(&name, TOSYA_APP_SPAN);
-		const struct dir_slot *w = dir_index_lookup_slot(ix, &wild);
-		const unsigned long use = 0ul - (unsigned long)(w != NULL);
-
-		hit = (const struct dir_slot *)(((unsigned long)hit & ~use) |
-						((unsigned long)w & use));
-	}
-	return hit;
+	key = dir_pair_key(&name, grp);
+	return dir_index_lookup_slot(ix, &key);
 }
 
 /* Return hidden entry index for (@app, name), or DIR_HIT_NONE. */
