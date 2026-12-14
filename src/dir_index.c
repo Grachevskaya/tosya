@@ -37,44 +37,6 @@ static const u64 dir_ph_a2[DIR_PH_SEEDS] = {
 	0x9e3779b185ebca87ull, 0xbf58476d1ce4e5b9ull,
 };
 
-// Sentinel meaning direct map could not decide; fall back to perfect table.
-#define DIR_MASK_SLOT_MISS 0xfffffffeu
-
-static inline u32 dir_index_mask_slot(const struct dir_index *ix, u32 hash,
-				      u32 len, u64 head8, u64 tail8)
-{
-	const u32 v = ix->mask_slot[hash & ix->mask_pos_mask];
-	const u32 e = v - 1u;
-
-	if (v == 0u)
-		return DIR_MASK_SLOT_MISS;
-	if (ix->mask[e].hash != hash || ix->mask_len[e] != len ||
-	    dir_head8(ix->mask[e].ptr, len) != head8 ||
-	    dir_tail8(ix->mask[e].ptr, len) != tail8)
-		return DIR_MASK_SLOT_MISS;
-	return e;
-}
-
-static u32 dir_index_mask_perfect(const struct dir_index *ix, u32 hash, u32 len,
-				  u64 head8, u64 tail8)
-{
-	struct dir_key key =
-		dir_key_make(ix->key0, ix->key1, hash, len, head8, tail8);
-
-	key.w1 ^= DIR_KEY_MASK_BIT;
-	return dir_index_lookup(ix, &key);
-}
-
-u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len, u64 head8,
-		   u64 tail8)
-{
-	const u32 e = dir_index_mask_slot(ix, hash, len, head8, tail8);
-
-	if (e != DIR_MASK_SLOT_MISS)
-		return e;
-	return dir_index_mask_perfect(ix, hash, len, head8, tail8);
-}
-
 static u32 dir_pair_count(const struct dir_names *s)
 {
 	const u32 slots = 1u << s->pair_bits;
@@ -129,21 +91,6 @@ static bool dir_item_add(struct dir_item *items, u32 *used, u32 cap, u32 *n,
 	return false;
 }
 
-// Populate the slow-path direct map (first mask landing on each slot wins).
-static void dir_mask_slot_fill(struct dir_index *ix)
-{
-	u32 i;
-
-	memset(ix->mask_slot, 0,
-	       (size_t)(ix->mask_pos_mask + 1u) * sizeof(u32));
-	for (i = 0; i < ix->nent; i++) {
-		const u32 pos = ix->mask[i].hash & ix->mask_pos_mask;
-
-		if (ix->mask_slot[pos] == 0u)
-			ix->mask_slot[pos] = i + 1u;
-	}
-}
-
 /* Fill's three answers: published, try another seed, or give up on allocation. */
 #define DIR_FILL_OK 1
 #define DIR_FILL_RETRY 0
@@ -158,7 +105,7 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 {
 	const u32 nent = set->nent;
 	const u32 npairs = dir_pair_count(set);
-	const u32 maxitems = npairs + nent;
+	const u32 maxitems = npairs;
 	const u32 slots = 1u << ix->bits;
 	const u32 buckets = 1u << ix->bucket_bits;
 	u32 cap = 8u;
@@ -194,7 +141,6 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		const struct dir_ent *e = &set->ent[i];
 		const u8 *name = set->arena + e->name_off;
 		const u8 *mask;
-		struct dir_key key;
 
 		/*
 		 * The same pool the set took its mask from, asked the same way: same (hash, len), same
@@ -210,12 +156,6 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 					       dir_tail8(name, e->len));
 		ix->mask[i].hash = dir_vfs_hash(parent, mask, e->len);
 		ix->mask[i].ptr = mask;
-		key = dir_key_make(set->key0, set->key1, ix->mask[i].hash,
-				   e->len, dir_head8(mask, e->len),
-				   dir_tail8(mask, e->len));
-		key.w1 ^= DIR_KEY_MASK_BIT;
-		if (!dir_item_add(items, used, cap, &n, &key, i + 1u))
-			goto out;
 	}
 	ix->has_wild = 0u;
 	for (i = 0; i < (1u << set->pair_bits); i++) {
@@ -312,7 +252,6 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 	}
 	if ((u64)n * DIR_LOAD_DEN > (u64)slots * DIR_LOAD_NUM)
 		goto out;
-	dir_mask_slot_fill(ix);
 	ok = true;
 out:
 	kvfree(tmp_pos);
@@ -351,8 +290,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 	const size_t hashes = (size_t)entries * sizeof(u32);
 	u32 bits;
 
-	for (bits = dir_index_bits(npairs + nent); bits <= DIR_SLOT_BITS_MAX;
-	     bits++) {
+	for (bits = dir_index_bits(npairs); bits <= DIR_SLOT_BITS_MAX; bits++) {
 		const u32 slots = 1u << bits;
 		/* At least one bucket: bits >= 3, so slots / 4 >= 2. */
 		const u32 bucket_bits = bits > 3u ? bits - 2u : 1u;
@@ -373,7 +311,6 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		 */
 		total = sizeof(*ix) + 8u;
 		total += (size_t)slots * sizeof(struct dir_slot) + 8u;
-		total += (size_t)slots * sizeof(u32) + 8u;
 		total += DIR_CALLERS_BYTES + 8u;
 		total += disp + 8u;
 		total += keys + 8u;
@@ -386,8 +323,6 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		p = DIR_ALIGN((u8 *)ix + sizeof(*ix));
 		ix->slot = (struct dir_slot *)p;
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(struct dir_slot));
-		ix->mask_slot = (u32 *)p;
-		p = DIR_ALIGN(p + (size_t)slots * sizeof(u32));
 		ix->callers = (unsigned long *)p;
 		p = DIR_ALIGN(p + DIR_CALLERS_BYTES);
 		ix->disp = (u32 *)p;
@@ -406,7 +341,6 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		ix->bucket_bits = bucket_bits;
 		ix->shift1 = 64u - bucket_bits;
 		ix->shift2 = 64u - bits;
-		ix->mask_pos_mask = slots - 1u;
 		ix->bytes = (u32)total;
 		for (seed = 0; seed < DIR_PH_SEEDS; seed++) {
 			int rc;
@@ -437,10 +371,10 @@ void dir_guards_index(struct dir_names *set)
 	u32 i;
 
 	for (i = 0; i < g_dir_guards; i++) {
-		struct dir_guard *g = g_dir_guard[i];
+		struct dir_guard *g = &g_dir_pool[i];
 		struct dir_index *ix, *old;
 
-		if (g == NULL)
+		if (g->inode == NULL)
 			continue;
 		ix = set != NULL ? dir_index_build(set, g->dentry) : NULL;
 		if (set != NULL && ix == NULL)

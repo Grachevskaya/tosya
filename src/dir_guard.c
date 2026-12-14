@@ -24,16 +24,13 @@
 struct dir_names __rcu *g_dir_names;
 u64 g_dir_callers[(TOSYA_APP_SPAN + 63u) / 64u];
 
-/* Per-filesystem i_op copies (contiguous array so dir_iop_is_ours() is one range check). */
-struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
-const struct inode_operations *g_dir_iop_orig[TOSYA_DIR_MAX];
-struct super_block *g_dir_iop_sb[TOSYA_DIR_MAX];
-u32 g_dir_fs;
-#define DIR_GUARD_HT_SIZE (TOSYA_DIR_MAX * 2u)
-#define DIR_GUARD_HT_MASK (DIR_GUARD_HT_SIZE - 1u)
-
-struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
-static struct dir_guard *g_dir_guard_ht[DIR_GUARD_HT_SIZE];
+/*
+ * Per-parent guard pool: each entry embeds its own inode_operations copy at
+ * offset 0 so lookup_fast() identifies protected parents and resolves their
+ * dir_guard in one range check with zero hash-table lookup.
+ */
+struct dir_guard g_dir_pool[TOSYA_DIR_MAX];
+unsigned long g_dir_pool_bytes;
 u32 g_dir_guards;
 // Module ref taken on first guard because inode_operations has no owner field.
 bool g_dir_pinned;
@@ -55,31 +52,19 @@ u32 g_dir_stage_stream_n;
 u32 g_dir_stage_stream_names_n;
 bool g_dir_stage_published;
 
-static inline u32 dir_guard_hash(const struct inode *dir)
+static inline struct dir_guard *dir_guard_of(struct inode *dir)
 {
-	const unsigned long v = (unsigned long)dir;
+	const struct inode_operations *iop;
+	unsigned long off;
 
-	return (u32)(((v >> 6) ^ (v >> 16)) * 0x9e3779b9u) & DIR_GUARD_HT_MASK;
+	if (dir == NULL)
+		return NULL;
+	iop = READ_ONCE(dir->i_op);
+	off = (unsigned long)iop - (unsigned long)g_dir_pool;
+	if (off >= READ_ONCE(g_dir_pool_bytes))
+		return NULL;
+	return (struct dir_guard *)iop;
 }
-
-static inline struct dir_guard *dir_guard_find(struct inode *dir)
-{
-	u32 pos = dir_guard_hash(dir);
-
-	for (;;) {
-		struct dir_guard *g = READ_ONCE(g_dir_guard_ht[pos]);
-
-		if (g == NULL)
-			return NULL;
-		if (g->inode == dir)
-			return g;
-		pos = (pos + 1u) & DIR_GUARD_HT_MASK;
-	}
-}
-
-static struct dir_guard *dir_guard_of(struct inode *dir);
-static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
-				   unsigned int flags);
 
 static __attribute__((always_inline)) inline bool
 dir_walk_guarded(struct dir_guard *g, u32 app, const struct qstr *last,
@@ -146,117 +131,29 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 }
 
 /*
- * Direct lookup_fast() entry for already-confirmed protected parents: skips
- * the redundant i_op range check and rewrites nd->last in place.
+ * Direct lookup_fast() entry for already-confirmed protected parents: @g is
+ * (struct dir_guard *)dir->i_op from the pool range check, so zero guard
+ * lookup is needed.
  */
-void tosya_dir_walk_qstr(struct inode *dir, struct qstr *last)
+void tosya_dir_walk_qstr(struct dir_guard *g, struct qstr *last)
 {
 	const u32 app = dir_caller_app();
 	const u8 *mask_bytes = last->name;
 	u32 mask_hash = last->hash;
-	struct dir_guard *g;
 
 	if (unlikely(app == POLICY_ID_NONE))
 		return;
 	rcu_read_lock();
-	g = dir_guard_find(dir);
-	if (likely(g != NULL)) {
-		(void)dir_walk_guarded(g, app, last, &mask_bytes, &mask_hash);
-		last->name = mask_bytes;
-		last->hash = mask_hash;
-	}
+	(void)dir_walk_guarded(g, app, last, &mask_bytes, &mask_hash);
+	last->name = mask_bytes;
+	last->hash = mask_hash;
 	rcu_read_unlock();
-}
-
-static inline bool dir_iop_is_ours(const struct inode_operations *iop)
-{
-	return iop >= &g_dir_iop[0] && iop < &g_dir_iop[g_dir_fs];
-}
-
-/* Return or allocate the per-superblock i_op copy with ->lookup = tosya_lookup. */
-static const struct inode_operations *
-dir_iop_for(struct super_block *sb, const struct inode_operations *orig)
-{
-	u32 i;
-
-	for (i = 0; i < g_dir_fs; i++) {
-		if (READ_ONCE(g_dir_iop_sb[i]) == sb)
-			return &g_dir_iop[i];
-	}
-	if (g_dir_fs >= TOSYA_DIR_MAX)
-		return NULL;
-	g_dir_iop[g_dir_fs] = *orig;
-	g_dir_iop[g_dir_fs].lookup = tosya_lookup;
-	WRITE_ONCE(g_dir_iop_orig[g_dir_fs], orig);
-	WRITE_ONCE(g_dir_iop_sb[g_dir_fs], sb);
-	smp_store_release(&g_dir_fs, g_dir_fs + 1u);
-	return &g_dir_iop[g_dir_fs - 1u];
-}
-
-static struct dir_guard *dir_guard_of(struct inode *dir)
-{
-	if (dir == NULL || !dir_iop_is_ours(READ_ONCE(dir->i_op)))
-		return NULL;
-	return dir_guard_find(dir);
-}
-
-/*
- * Replaced ->lookup for protected parents. Hidden names were already rewritten
- * to their synthetic mask M in lookup_fast(); delegating M to g->orig->lookup()
- * lets the filesystem miss and populate a normal negative dentry.
- */
-static struct dentry *tosya_lookup(struct inode *dir, struct dentry *dentry,
-				   unsigned int flags)
-{
-	const u32 len = dentry->d_name.len;
-	struct dir_guard *g;
-	struct dentry *res;
-	bool mask = false;
-
-	down_read(&g_dir_sem);
-	g = dir_guard_of(dir);
-	if (unlikely(g == NULL)) {
-		const struct inode_operations *cur_iop = READ_ONCE(dir->i_op);
-		const struct inode_operations *fallback =
-			dir_iop_is_ours(cur_iop) ?
-				READ_ONCE(g_dir_iop_orig[cur_iop -
-							 &g_dir_iop[0]]) :
-				NULL;
-
-		up_read(&g_dir_sem);
-		if (fallback != NULL && fallback->lookup != NULL)
-			return fallback->lookup(dir, dentry, flags);
-		return ERR_PTR(-EAGAIN);
-	}
-	if (len != 0 && len <= TOSYA_NAME_MAX) {
-		const struct dir_index *ix;
-		const u8 *name = dentry->d_name.name;
-		const u32 app = dir_caller_app();
-
-		rcu_read_lock();
-		ix = rcu_dereference(g->idx);
-		if (ix != NULL && dir_index_caller(ix, app))
-			mask = dir_index_mask(ix, dentry->d_name.hash, len,
-					      dir_head8(name, len),
-					      dir_tail8(name, len)) !=
-			       DIR_HIT_NONE;
-		rcu_read_unlock();
-	}
-	if (mask) {
-		res = g->orig->lookup(dir, dentry, flags);
-		up_read(&g_dir_sem);
-		return res;
-	}
-	res = g->orig->lookup(dir, dentry, flags);
-	up_read(&g_dir_sem);
-	return res;
 }
 
 /* Register a protected parent inode; caller holds g_dir_sem (write) and g_dir_lock. */
 int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 {
 	const struct inode_operations *orig;
-	const struct inode_operations *iop;
 	struct dir_guard *g;
 	u32 i, n;
 
@@ -265,13 +162,9 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	orig = READ_ONCE(inode->i_op);
 	if (orig == NULL || orig->lookup == NULL)
 		return -EOPNOTSUPP;
-	iop = dir_iop_for(inode->i_sb, orig);
-	if (iop == NULL)
-		return -ENOSPC;
 	n = smp_load_acquire(&g_dir_guards);
 	for (i = 0; i < n; i++) {
-		g = READ_ONCE(g_dir_guard[i]);
-		if (g != NULL && g->inode == inode)
+		if (g_dir_pool[i].inode == inode)
 			return 0;
 	}
 	if (n >= TOSYA_DIR_MAX) {
@@ -283,17 +176,14 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 			return -ENODEV;
 		g_dir_pinned = true;
 	}
-	g = kzalloc(sizeof(*g), GFP_KERNEL);
-	if (g == NULL)
-		return -ENOMEM;
+	g = &g_dir_pool[n];
+	memset(g, 0, sizeof(*g));
 	g->inode = igrab(inode);
-	if (g->inode == NULL) {
-		kfree(g);
+	if (g->inode == NULL)
 		return -ENOENT;
-	}
 	g->dentry = dget(dentry);
 	g->orig = orig;
-	g->iop = iop;
+	g->iop = *orig;
 	g->dev = inode->i_sb->s_dev;
 	g->ino = inode->i_ino;
 	/*
@@ -318,19 +208,13 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 		}
 	}
 	/*
-	 * The table is complete before any inode can point at it, and the record
-	 * is complete before a lookup can find it.
+	 * The guard record and its index are complete before the pool bound
+	 * widens and before inode->i_op points to &g->iop.
 	 */
-	WRITE_ONCE(g_dir_guard[n], g);
-	{
-		u32 pos = dir_guard_hash(g->inode);
-
-		while (g_dir_guard_ht[pos] != NULL)
-			pos = (pos + 1u) & DIR_GUARD_HT_MASK;
-		smp_store_release(&g_dir_guard_ht[pos], g);
-	}
 	smp_store_release(&g_dir_guards, n + 1u);
-	WRITE_ONCE(inode->i_op, iop);
+	smp_store_release(&g_dir_pool_bytes,
+			  (unsigned long)(n + 1u) * sizeof(struct dir_guard));
+	WRITE_ONCE(inode->i_op, &g->iop);
 	return 0;
 }
 
@@ -600,18 +484,15 @@ void dir_guard_remove_all(void)
 	down_write(&g_dir_sem);
 	mutex_lock(&g_dir_lock);
 	n = smp_load_acquire(&g_dir_guards);
-	/* With the count at zero no new lookup can find a record. */
+	/* With the pool bound at zero no new lookup can find a record. */
+	smp_store_release(&g_dir_pool_bytes, 0);
 	smp_store_release(&g_dir_guards, 0);
 	for (i = 0; i < n; i++) {
-		struct dir_guard *g = READ_ONCE(g_dir_guard[i]);
+		struct dir_guard *g = &g_dir_pool[i];
 
-		if (g == NULL)
-			continue;
-		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == g->iop)
+		if (g->inode != NULL && READ_ONCE(g->inode->i_op) == &g->iop)
 			WRITE_ONCE(g->inode->i_op, g->orig);
 	}
-	for (i = 0; i < DIR_GUARD_HT_SIZE; i++)
-		WRITE_ONCE(g_dir_guard_ht[i], NULL);
 	old = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, NULL);
@@ -619,28 +500,18 @@ void dir_guard_remove_all(void)
 		kvfree_rcu(old, rcu);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
-	/*
-	 * The fast walk enters under RCU, and the replaced lookup is kept out by
-	 * g_dir_sem, so one grace period after the count and the set are gone no
-	 * reader can still be inside a record.
-	 */
 	synchronize_rcu();
 	for (i = 0; i < (TOSYA_APP_SPAN + 63u) / 64u; i++)
 		WRITE_ONCE(g_dir_callers[i], 0);
 	for (i = 0; i < n; i++) {
-		struct dir_guard *g = READ_ONCE(g_dir_guard[i]);
+		struct dir_guard *g = &g_dir_pool[i];
 
-		if (g == NULL)
+		if (g->inode == NULL)
 			continue;
 		iput(g->inode);
 		dput(g->dentry);
-		/*
-		 * All readers have drained past synchronize_rcu() and no writers run during
-		 * teardown, so the index pointer is exclusively owned here and freed via RCU.
-		 */
 		dir_index_free(rcu_dereference_protected(g->idx, 1));
-		kfree(g);
-		g_dir_guard[i] = NULL;
+		memset(g, 0, sizeof(*g));
 	}
 	dir_stage_reset();
 	kvfree(g_uid_pairs);

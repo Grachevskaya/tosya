@@ -19,8 +19,7 @@ struct dir_ent {
 #define DIR_SLOT_BITS_MAX 20u
 #define DIR_DISP_TRIES 1024u
 #define DIR_PH_SEEDS 8u
-// Domain bit distinguishing stored mask keys from name keys in the same table.
-#define DIR_KEY_MASK_BIT 0x8000000000000000ull
+// Domain bit reserved for future key domains (unused now that masks are not indexed).
 #define DIR_CALLERS_BYTES \
 	(BITS_TO_LONGS(TOSYA_APP_SPAN) * sizeof(unsigned long))
 
@@ -79,10 +78,8 @@ struct dir_index {
 	u32 shift1;
 	u32 shift2;
 	u32 has_wild;
-	u32 mask_pos_mask;
 	u32 bytes;
 	struct dir_slot *slot; // [1 << bits]
-	u32 *mask_slot; // [1 << bits] direct map for stored masks (ent + 1)
 	unsigned long *callers; // [BITS_TO_LONGS(TOSYA_APP_SPAN)]
 	u32 *disp; // [1 << bucket_bits]
 	struct dir_key *name_key; // [nent]
@@ -93,12 +90,12 @@ struct dir_index {
 };
 
 struct dir_guard {
+	struct inode_operations
+		iop; // per-parent copy (offset 0 so (dir_guard *)i_op == g)
 	struct dir_index __rcu *idx;
 	struct inode *inode;
 	struct dentry *dentry;
 	const struct inode_operations *orig;
-	const struct inode_operations
-		*iop; // per-fs copy with ->lookup = tosya_lookup
 	u64 ino;
 	dev_t dev;
 };
@@ -121,11 +118,8 @@ struct dir_mask_blob {
 };
 
 extern struct dir_names __rcu *g_dir_names;
-extern struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
-extern const struct inode_operations *g_dir_iop_orig[TOSYA_DIR_MAX];
-extern struct super_block *g_dir_iop_sb[TOSYA_DIR_MAX];
-extern u32 g_dir_fs;
-extern struct dir_guard *g_dir_guard[TOSYA_DIR_MAX];
+extern struct dir_guard g_dir_pool[TOSYA_DIR_MAX];
+extern unsigned long g_dir_pool_bytes;
 extern u32 g_dir_guards;
 extern bool g_dir_pinned;
 #ifdef __KERNEL__
@@ -307,8 +301,6 @@ static inline u32 dir_index_hidden(const struct dir_index *ix, u32 app,
 }
 
 void dir_index_free(struct dir_index *ix);
-u32 dir_index_mask(const struct dir_index *ix, u32 hash, u32 len, u64 head8,
-		   u64 tail8);
 struct dir_index *dir_index_build(const struct dir_names *set,
 				  const struct dentry *parent);
 void dir_guards_index(struct dir_names *set);

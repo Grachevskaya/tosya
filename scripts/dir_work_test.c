@@ -348,24 +348,10 @@ static const char *link_stub(struct dentry *dentry, struct inode *inode,
 static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 				  unsigned int flags)
 {
-	const struct dir_index *ix = NULL;
-	u32 i;
-
+	(void)dir;
 	(void)flags;
 	g_w.orig_lookup++;
-	for (i = 0; i < dir_guard_count(); i++) {
-		struct dir_guard *g = g_dir_guard[i];
-
-		if (g != NULL && g->inode == dir) {
-			ix = g->idx;
-			break;
-		}
-	}
-	if (ix != NULL &&
-	    dir_index_mask(ix, dentry->d_name.hash, dentry->d_name.len,
-			   dir_head8(dentry->d_name.name, dentry->d_name.len),
-			   dir_tail8(dentry->d_name.name,
-				     dentry->d_name.len)) != DIR_HIT_NONE) {
+	if (dentry->d_name.len > 0 && (dentry->d_name.name[0] & 0x80u) != 0u) {
 		d_add(dentry, NULL);
 		return NULL;
 	}

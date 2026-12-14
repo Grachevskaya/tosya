@@ -322,25 +322,15 @@ static const struct dir_index *guard_index(int parent);
 static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 				  unsigned int flags)
 {
-	const struct dir_index *ix = NULL;
-	int p;
-
+	(void)dir;
 	(void)flags;
 	g_orig_calls++;
 	g_orig_len = dentry->d_name.len;
 	g_orig_hash = dentry->d_name.hash;
 	memcpy(g_orig_name, dentry->d_name.name, dentry->d_name.len);
 	g_orig_name[dentry->d_name.len] = '\0';
-	for (p = 0; p < NPARENT; p++)
-		if (&g_parent[p] == dir) {
-			ix = guard_index(p);
-			break;
-		}
-	if (ix != NULL &&
-	    dir_index_mask(ix, dentry->d_name.hash, dentry->d_name.len,
-			   dir_head8(dentry->d_name.name, dentry->d_name.len),
-			   dir_tail8(dentry->d_name.name,
-				     dentry->d_name.len)) != DIR_HIT_NONE) {
+	/* Synthetic masks set the high bit on every byte, so no filesystem holds them. */
+	if (dentry->d_name.len > 0 && (dentry->d_name.name[0] & 0x80u) != 0u) {
 		d_add(dentry, NULL);
 		return NULL;
 	}
@@ -498,8 +488,8 @@ static const struct dir_index *guard_index(int parent)
 
 	if (parent < 0 || (u32)parent >= dir_guard_count())
 		return NULL;
-	g = g_dir_guard[parent];
-	return g != NULL ? g->idx : NULL;
+	g = &g_dir_pool[parent];
+	return g->inode != NULL ? g->idx : NULL;
 }
 
 /* What that index answers for one caller and one name. */
@@ -545,19 +535,16 @@ static void check_copies(void)
 	int i;
 
 	for (i = 0; i < NPARENT; i++) {
-		CHECK(g_parent[i].i_op == &g_dir_iop[0],
-		      "every protected inode points at the one table");
-		CHECK(g_parent[i].i_op->lookup == tosya_lookup,
-		      "the table's lookup is the cold path");
-		CHECK(g_parent[i].i_op->permission == g_orig[0].permission,
-		      "permission is the first parent's, unchanged");
-		CHECK(g_parent[i].i_op->get_link == g_orig[0].get_link,
-		      "get_link is the first parent's, unchanged");
-		CHECK(g_parent[i].i_op->magic == g_orig[0].magic,
+		CHECK(g_parent[i].i_op == &g_dir_pool[i].iop,
+		      "each protected inode points at its own pool guard iop");
+		CHECK(g_parent[i].i_op->lookup == orig_lookup,
+		      "the copied table keeps orig_lookup directly");
+		CHECK(g_parent[i].i_op->permission == g_orig[i].permission,
+		      "permission is unchanged");
+		CHECK(g_parent[i].i_op->get_link == g_orig[i].get_link,
+		      "get_link is unchanged");
+		CHECK(g_parent[i].i_op->magic == g_orig[i].magic,
 		      "the rest of the table is that copy, not a template");
-		if (i > 0)
-			CHECK(g_parent[i].i_op == g_parent[0].i_op,
-			      "two parents share one table");
 	}
 	CHECK(g_parent[NPARENT].i_op == &g_orig[NPARENT],
 	      "an unregistered inode keeps its table");
@@ -807,18 +794,10 @@ static void check_index_cost(void)
 
 	CHECK(h.hash == ix0->name_hash[0],
 	      "the query hash is the first parent's stored hash(N)");
-	CHECK(dir_index_mask(ix0, ix0->mask[0].hash, mask_len,
-			     dir_head8(mask, mask_len),
-			     dir_tail8(mask, mask_len)) == 0,
-	      "the cold path finds the stored mask by hash(M)");
-	CHECK(dir_index_mask(ix1, ix0->mask[0].hash, mask_len,
-			     dir_head8(mask, mask_len),
-			     dir_tail8(mask, mask_len)) == DIR_HIT_NONE,
-	      "another parent's mask hash finds nothing here");
-	CHECK(dir_index_mask(ix0, ix0->mask[0].hash, mask_len,
-			     dir_head8(mask, mask_len) ^ 1u,
-			     dir_tail8(mask, mask_len)) == DIR_HIT_NONE,
-	      "a wrong mask head8 does not find the mask either");
+	CHECK(mask != NULL && mask_len == 14 && (mask[0] & 0x80u) != 0u,
+	      "the stored mask has high-bit bytes");
+	CHECK(ix0->mask[0].hash != ix1->mask[0].hash,
+	      "different parents give the same mask different VFS hashes");
 	h = guard_hit(0, 123, miss_name, 14);
 	CHECK(h.idx == DIR_HIT_NONE, "the ordinary name is not found");
 	h = guard_hit(0, 124, hit_name, 14);

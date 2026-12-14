@@ -110,13 +110,13 @@ int tosya_dir_names_reapply(void);
 void tosya_token_get(u32 out[4]);
 struct qstr;
 void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
-struct inode;
+struct dir_guard;
 struct dentry;
 /* Look up (parent, last) in the per-parent perfect table; sets mask_bytes/mask_hash on hit. */
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash);
-/* Direct lookup_fast() entry for already-confirmed protected parent inodes. */
-void tosya_dir_walk_qstr(struct inode *dir, struct qstr *last);
+/* Direct lookup_fast() entry for already-confirmed protected parent guards. */
+void tosya_dir_walk_qstr(struct dir_guard *g, struct qstr *last);
 u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
 

@@ -25,8 +25,8 @@
 #include "callsite.h"
 #include "kaux.h"
 
-extern struct inode_operations g_dir_iop[TOSYA_DIR_MAX];
-extern u32 g_dir_fs;
+extern struct dir_guard g_dir_pool[];
+extern unsigned long g_dir_pool_bytes;
 
 enum {
 	HOOK_FIND_USER = 0,
@@ -258,10 +258,11 @@ tosya_lookup_fast_hook(void *nd, void *a1, void *a2)
 		const struct inode_operations *iop =
 			dir ? READ_ONCE(dir->i_op) : NULL;
 
-		if (unlikely(iop >= &g_dir_iop[0] &&
-			     iop < &g_dir_iop[READ_ONCE(g_dir_fs)]))
+		if (unlikely((unsigned long)iop - (unsigned long)g_dir_pool <
+			     READ_ONCE(g_dir_pool_bytes)))
 			tosya_dir_walk_qstr(
-				dir, (struct qstr *)((u8 *)nd + g_nd_last_off));
+				(struct dir_guard *)iop,
+				(struct qstr *)((u8 *)nd + g_nd_last_off));
 	}
 	return ((lookup_fast_fn)g_hooks[HOOK_LOOKUP_FAST].orig)(nd, a1, a2);
 }

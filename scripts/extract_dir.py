@@ -12,17 +12,15 @@ BEGIN = "/* TOSYA_DIR_BEGIN"
 END = "/* TOSYA_DIR_END */"
 PARTS = ("src/dir_internal.h", "src/dir_mask.c", "src/dir_index.c",
          "src/dir_guard.c")
-NEEDED = ("tosya_lookup", "dir_guard_add_inode", "dir_guard_remove_all",
-          "dir_names_apply", "dir_stage_add", "dir_mask_make",
-          "dir_vfs_hash(", "dir_index_build(", "dir_index_hidden(",
-          "dir_index_mask(", "dir_index_lookup(", "dir_index_pos(",
-          "dir_index_bucket(", "dir_guards_index(", "tosya_dir_walk_last(",
-          "dir_edge8(", "full_name_hash(", "g->orig->lookup(", "g_dir_iop",
-          "dir_index_caller(", "dir_index_mask_slot(", "dir_mask_slot_fill(")
+NEEDED = ("dir_guard_add_inode", "dir_guard_remove_all", "dir_names_apply",
+          "dir_stage_add", "dir_mask_make", "dir_vfs_hash(",
+          "dir_index_build(", "dir_index_hidden(", "dir_index_lookup(",
+          "dir_index_pos(", "dir_index_bucket(", "dir_guards_index(",
+          "tosya_dir_walk_last(", "tosya_dir_walk_qstr(", "dir_edge8(",
+          "full_name_hash(", "g_dir_pool", "dir_index_caller(")
 GONE = ("dir_hidden_probe(const struct dir_names", "dir_mask_find(",
         "dir_bytes_eq(", "g_dir_empty_names", "struct dir_pair",
-        "DIR_PAIR_PROBES", "ix->pair[pos]", "g->iop = *orig",
-        "dir->i_op == &g->iop", "&g->iop", "TOSYA_DIR_TEST", "g_dir_test_")
+        "DIR_PAIR_PROBES", "ix->pair[pos]", "TOSYA_DIR_TEST", "g_dir_test_")
 
 
 def extract_block(path: pathlib.Path) -> str:
