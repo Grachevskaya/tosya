@@ -24,6 +24,7 @@ struct apply_pair {
 };
 
 struct layout {
+	struct uid_pair64 *tgt64;
 	struct uid_pair *tgt;
 	u64 *masks;
 	u16 *cid;
@@ -248,12 +249,13 @@ static u16 tosya_mask_intern(u64 *pool, u32 *hash, u32 hsize, u32 *npool,
 
 static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 {
-	struct uid_pair *tgt;
-	u64 *masks;
+	struct uid_pair64 *tgt64 = NULL;
+	struct uid_pair *tgt = NULL;
+	u64 *masks = NULL;
 	u64 *scratch;
-	u32 *mhash;
+	u32 *mhash = NULL;
 	u8 *used;
-	u32 i, j, k, nlines, nt = 0, maxdist = 0, hsize, npool = 1;
+	u32 i, j, k, nlines, nt = 0, maxdist = 0, hsize = 0, npool = 1;
 	size_t last = 0;
 
 	_Static_assert(POLICY_WAY <= 8, "one byte of slots per line");
@@ -289,6 +291,65 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 			return -1;
 		}
 		nlines <<= 1;
+	}
+
+	if (l->nmask_words == 1u) {
+		tgt64 = kcalloc((size_t)nlines * POLICY_WAY, sizeof(*tgt64),
+				GFP_KERNEL);
+		if (!tgt64)
+			goto fail;
+		for (i = 0; i < n; i++) {
+			const u32 t = p[i].target;
+			const u32 c = p[i].caller;
+			u32 app;
+
+			if (i == 0 || p[i - 1].target != t) {
+				const u32 unit = policy_line(t, nlines);
+				const u32 sub = policy_subslot(t);
+				u32 placed = 0;
+
+				for (k = 0; k < POLICY_PROBE_MAX; k++) {
+					const u32 line = (unit + k) &
+							 (nlines - 1);
+					struct uid_pair64 *s =
+						&tgt64[(size_t)line * POLICY_WAY +
+						       sub];
+
+					if (!s->target) {
+						s->target = t;
+						last = (size_t)line *
+							       POLICY_WAY +
+						       sub;
+						if (k > maxdist)
+							maxdist = k;
+						placed = 1;
+						nt++;
+						break;
+					}
+				}
+				if (!placed)
+					goto fail;
+			}
+			app = c % 100000u;
+			if (app == 0) {
+				tgt64[last].flags |= POLICY_WILD_FLAG;
+				continue;
+			}
+			if (app >= POLICY_APP_ID_MIN &&
+			    app < POLICY_APP_ID_MIN + POLICY_APP_ID_SPAN) {
+				j = l->cid[app - POLICY_APP_ID_MIN];
+				if (j != 0xffffu)
+					tgt64[last].mask |= 1ULL << (j & 63);
+			}
+		}
+		l->tgt64 = tgt64;
+		l->tgt = NULL;
+		l->masks = NULL;
+		l->nmasks = 0;
+		l->nlines = nlines;
+		l->ntargets = nt;
+		l->probe = maxdist ? (maxdist < 2 ? 2 : POLICY_PROBE_MAX) : 1;
+		return 0;
 	}
 
 	tgt = kcalloc((size_t)nlines * POLICY_WAY, sizeof(*tgt), GFP_KERNEL);
@@ -369,6 +430,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 		}
 	}
 
+	l->tgt64 = NULL;
 	l->tgt = tgt;
 	l->masks = masks;
 	l->nmasks = npool;
@@ -378,6 +440,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	return 0;
 
 fail:
+	kfree(tgt64);
 	kfree(masks);
 	kfree(tgt);
 	return -1;
@@ -453,6 +516,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 	}
 
 	if (ok) {
+		np->tgt64 = l.tgt64;
 		np->tgt = l.tgt;
 		np->mask_pool = l.masks;
 		np->cid = l.cid;
@@ -461,7 +525,9 @@ int policy_apply(const u32 *pairs, u32 npairs)
 		np->nmask_words = l.nmask_words;
 		np->npairs = n;
 		np->ncallers = ncallers;
+		np->ngroups = ngroups;
 		np->wild = wild;
+		l.tgt64 = NULL;
 		l.tgt = NULL;
 		l.masks = NULL;
 		l.cid = NULL;
@@ -490,6 +556,7 @@ int policy_apply(const u32 *pairs, u32 npairs)
 	}
 
 out:
+	kfree(l.tgt64);
 	kfree(l.masks);
 	kfree(l.tgt);
 	kfree(l.cid);

@@ -11,11 +11,12 @@
  */
 struct policy {
 	struct policy_hot hot;
+	struct uid_pair64 *tgt64;
 	struct uid_pair *tgt;
 	u64 *mask_pool;
 	u16 *cid;
 	u64 caller_bm[TOSYA_CALLER_LONGS];
-	u32 nprobe, nlines, nmask_words, npairs, ncallers;
+	u32 nprobe, nlines, nmask_words, npairs, ncallers, ngroups;
 	u32 wild;
 };
 

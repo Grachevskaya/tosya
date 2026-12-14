@@ -26,6 +26,7 @@ struct cred;
  * Zeroed stand-in tables so the hot path needs no NULL check when no policy
  * is loaded.
  */
+static struct uid_pair64 dummy_tgt64[POLICY_MIN_LINES * POLICY_WAY];
 static struct uid_pair dummy_tgt[POLICY_MIN_LINES * POLICY_WAY];
 static u64 dummy_mask_pool[POLICY_MIN_LINES * POLICY_WAY];
 static u16 dummy_cid[POLICY_APP_ID_SPAN];
@@ -33,6 +34,7 @@ static u16 dummy_cid[POLICY_APP_ID_SPAN];
 struct policy g_policy_empty = {
 	.hot = {
 		.cid = dummy_cid,
+		.tgt64 = dummy_tgt64,
 		.tgt = dummy_tgt,
 		.mask_pool = dummy_mask_pool,
 		.caller_bm = g_policy_empty.caller_bm,
@@ -42,6 +44,7 @@ struct policy g_policy_empty = {
 		.nprobe = POLICY_WAY,
 		.nmask_words = 1,
 	},
+	.tgt64 = dummy_tgt64,
 	.tgt = dummy_tgt,
 	.mask_pool = dummy_mask_pool,
 	.cid = dummy_cid,
@@ -57,6 +60,7 @@ static void policy_release(struct policy *p)
 {
 	if (!p || p == &g_policy_empty)
 		return;
+	kfree(p->tgt64);
 	kfree(p->tgt);
 	kfree(p->mask_pool);
 	kfree(p->cid);
@@ -93,11 +97,12 @@ void policy_publish(struct policy *np)
 
 	memcpy(np->caller_bm, next_bm, sizeof(next_bm));
 	np->hot.cid = np->cid;
+	np->hot.tgt64 = np->tgt64;
 	np->hot.tgt = np->tgt;
 	np->hot.mask_pool = np->mask_pool;
 	np->hot.caller_bm = np->caller_bm;
 	np->hot.wild = np->wild;
-	np->hot.ngroups = np->ncallers;
+	np->hot.ngroups = np->ngroups;
 	np->hot.nlines_mask = np->nlines - 1u;
 	np->hot.nprobe = np->nprobe;
 	np->hot.nmask_words = np->nmask_words;
@@ -131,27 +136,26 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 	sub = h & (POLICY_WAY - 1);
 	unit = (h >> 3) & (p->nlines - 1);
 
-	sl = &p->tgt[(size_t)unit * POLICY_WAY + sub];
-	if (p->nprobe == 1) {
-		const u64 *m = likely(p->nmask_words == 1) ?
-				       &p->mask_pool[sl->mask_id] :
-				       &p->mask_pool[(size_t)sl->mask_id *
-						     p->nmask_words];
+	if (likely(p->tgt64 != NULL)) {
+		for (k = 0; k < p->nprobe; k++) {
+			const u32 line = (unit + k) & (p->nlines - 1);
+			const struct uid_pair64 *s64 =
+				&p->tgt64[(size_t)line * POLICY_WAY + sub];
 
+			eq = (s64->target == t);
+			bit = (u32)((s64->mask >> (cid & 63)) & 1u);
+			hit |= eq & bit & (cid != POLICY_ID_NONE);
+			wild |= eq & (s64->flags >> 15);
+		}
+	} else if (p->nprobe == 1) {
+		const u64 *m;
+
+		sl = &p->tgt[(size_t)unit * POLICY_WAY + sub];
+		m = &p->mask_pool[(size_t)sl->mask_id * p->nmask_words];
 		eq = (sl->target == t);
 		bit = mask_bit(m, cid);
 		hit = eq & bit & (cid != POLICY_ID_NONE);
 		wild = eq & ((u32)sl->flags >> 15);
-	} else if (likely(p->nmask_words == 1)) {
-		for (k = 0; k < p->nprobe; k++) {
-			const u32 line = (unit + k) & (p->nlines - 1);
-
-			sl = &p->tgt[(size_t)line * POLICY_WAY + sub];
-			eq = (sl->target == t);
-			bit = mask_bit(&p->mask_pool[sl->mask_id], cid);
-			hit |= eq & bit & (cid != POLICY_ID_NONE);
-			wild |= eq & ((u32)sl->flags >> 15);
-		}
 	} else {
 		for (k = 0; k < p->nprobe; k++) {
 			const u32 line = (unit + k) & (p->nlines - 1);

@@ -70,6 +70,12 @@ struct uid_pair { // 8 bytes; POLICY_WAY fill one cache line
 	u16 mask_id; // index into interned caller mask pool; 0 = empty
 };
 
+struct uid_pair64 { // 16 bytes; inline 64-bit mask when nmask_words == 1
+	u32 target;
+	u32 flags; // POLICY_WILD_FLAG
+	u64 mask;
+};
+
 int policy_apply(const u32 *pairs, u32 npairs);
 
 /* Diagnostics jump label; patched to NOP when disabled. */
@@ -173,6 +179,7 @@ struct pt_regs;
 /* First member of struct policy so the inlined fast path reads one cache line from g_pol. */
 struct policy_hot {
 	const u16 *cid;
+	const struct uid_pair64 *tgt64; // non-NULL when nmask_words == 1
 	const struct uid_pair *tgt;
 	const u64 *mask_pool;
 	const u64 *caller_bm;
@@ -266,30 +273,17 @@ static __always_inline u32 policy_query_ruled(u32 target, u32 app)
 			return 0;
 		}
 	}
-	if (likely(hot->nprobe == 1u)) {
+	if (likely(hot->nprobe == 1u && hot->tgt64 != NULL)) {
 		const u32 h = target ^ (target >> 15);
 		const u32 sub = h & (POLICY_WAY - 1);
 		const u32 unit = (h >> 3) & hot->nlines_mask;
-		const struct uid_pair *sl =
-			&hot->tgt[(size_t)unit * POLICY_WAY + sub];
+		const struct uid_pair64 *sl =
+			&hot->tgt64[(size_t)unit * POLICY_WAY + sub];
 		const u32 eq = (sl->target == target);
-		u32 bit, hit, wild;
+		const u32 bit = (u32)((sl->mask >> (cid & 63)) & 1u);
+		const u32 hit = eq & bit & (cid != POLICY_ID_NONE);
+		const u32 wild = eq & (sl->flags >> 15);
 
-		if (likely(hot->nmask_words == 1u)) {
-			bit = (u32)((hot->mask_pool[sl->mask_id] >>
-				     (cid & 63)) &
-				    1u);
-		} else {
-			const u32 w = (cid == POLICY_ID_NONE) ? 0u : (cid >> 6);
-
-			bit = (u32)((hot->mask_pool[(size_t)sl->mask_id *
-							    hot->nmask_words +
-						    w] >>
-				     (cid & 63)) &
-				    1u);
-		}
-		hit = eq & bit & (cid != POLICY_ID_NONE);
-		wild = eq & ((u32)sl->flags >> 15);
 		res = (u32)tosya_select((u64)(target | POLICY_UID_MASK_BIT),
 					(u64)0, hit | wild);
 	} else {
