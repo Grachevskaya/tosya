@@ -287,9 +287,9 @@ static struct inode *ilookup(struct super_block *sb, unsigned long ino)
 	if (sb != &g_sb)
 		return NULL;
 	if (ino == 100)
-		return g_a;
+		return igrab(g_a);
 	if (ino == 200)
-		return g_b;
+		return igrab(g_b);
 	return NULL;
 }
 
@@ -336,6 +336,7 @@ static void scenario_early_put(void)
 {
 	setup_a(0);
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
 	// The table is built when the rule first meets the file, which is what the inode hook does.
 	tosya_apk_shadow_apply(g_a);
 	assert(g_shadow_n == 1);
@@ -355,11 +356,13 @@ static void scenario_no_reuse(void)
 	setup_a(1);
 	setup_b(0);
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	shadow_drop_id(tosya_encode_dev(g_sb.s_dev), 100);
 	assert(g_shadow[0]->parked);
 
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 200, 10456) == 0);
+	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_b);
 	assert(g_shadow_n == 2);
 	assert(!g_shadow[1]->parked);
@@ -379,12 +382,14 @@ static void scenario_readd(void)
 {
 	setup_a(1);
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	shadow_drop_id(tosya_encode_dev(g_sb.s_dev), 100);
 	/* Putting the file back is the sweep's work in the kernel, and the host has no cache to
 	 * sweep: it happens here so that the second table is built from the file's own operations. */
 	g_a->i_fop = &ops_a;
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	assert(g_shadow_n == 2);
 	assert(g_shadow[1]->orig_open != tosya_shadow_open);
@@ -397,6 +402,7 @@ static void scenario_remove(void)
 {
 	setup_a(1);
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	assert(g_a->i_fop == &g_shadow[0]->fops);
 	tosya_apk_remove();
@@ -450,6 +456,7 @@ static void scenario_reclaim(void)
 {
 	setup_a(1);
 	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	assert(g_shadow_n == 1);
 
@@ -497,7 +504,6 @@ static void scenario_sweep_cached(void)
 
 	setup_a(1);
 	assert(shadow_arm(dev, 100, 10123) == 0);
-	assert(g_staging != NULL);
 	assert(tosya_apk_stream_finish() == 1);
 	assert(g_a->i_fop == &g_shadow[0]->fops);
 	assert(open_through(&g_shadow[0]->fops, g_a) == 11);
@@ -615,6 +621,7 @@ static void scenario_contend(void)
 	setup_a(1);
 	for (i = 0; i < 8; i++)
 		assert(shadow_arm(dev, (u64)(100 + i), 10123) == 0);
+	tosya_index_rebuild_locked();
 	for (t = 0; t < 6; t++)
 		assert(pthread_create(&th[t], NULL, reader_thread, NULL) == 0);
 	for (i = 0; i < 200; i++) {
@@ -628,6 +635,7 @@ static void scenario_contend(void)
 		g_a->i_fop = &ops_a;
 		(void)tosya_apk_stream_finish();
 		assert(shadow_arm(dev, 100, 10123) == 0);
+		tosya_index_rebuild_locked();
 	}
 	for (t = 0; t < 6; t++)
 		assert(pthread_join(th[t], NULL) == 0);

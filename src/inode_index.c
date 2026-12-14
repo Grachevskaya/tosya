@@ -19,7 +19,6 @@
 #ifndef TOSYA_HOST_TEST
 /* TOSYA_SHADOW_BEGIN: lifted by scripts/extract_shadow.py */
 static struct tosya_index __rcu *g_index;
-static struct tosya_index *g_staging;
 
 #ifdef TOSYA_SHADOW_TEST
 static unsigned long g_index_reads;
@@ -164,8 +163,6 @@ void tosya_index_rebuild_locked(void)
 	rcu_assign_pointer(g_index, ni);
 	if (old != NULL)
 		kvfree_rcu(old, rcu);
-	kvfree(g_staging);
-	g_staging = NULL;
 }
 
 struct tosya_shadow *tosya_index_get(u32 dev, u64 ino)
@@ -183,62 +180,6 @@ struct tosya_shadow *tosya_index_get(u32 dev, u64 ino)
 	return found;
 }
 
-struct tosya_shadow *tosya_index_get_staging(u32 dev, u64 ino)
-{
-	if (g_staging == NULL)
-		return NULL;
-	return index_lookup(g_staging, dev, ino);
-}
-
-bool tosya_index_has_staging(void)
-{
-	return READ_ONCE(g_staging) != NULL;
-}
-
-static bool index_put_wider(void)
-{
-	u32 bits;
-
-	for (bits = g_staging->bits + 1u; bits <= TOSYA_INDEX_MAX_BITS;
-	     bits++) {
-		struct tosya_index *ni = index_new(bits);
-		bool placed = true;
-		u32 i;
-
-		if (ni == NULL)
-			return false;
-		for (i = 0; i < g_shadow_n && placed; i++) {
-			if (g_shadow[i]->parked)
-				continue;
-			placed = index_insert(ni, g_shadow[i]->dev,
-					      g_shadow[i]->ino, g_shadow[i]);
-		}
-		if (placed) {
-			kvfree(g_staging);
-			g_staging = ni;
-			return true;
-		}
-		kvfree(ni);
-	}
-	pr_warn_once("tosya: the apk index has no room for every record\n");
-	return false;
-}
-
-bool tosya_index_put(u32 dev, u64 ino, struct tosya_shadow *s)
-{
-	struct tosya_index *ix = g_staging;
-
-	if (ix == NULL) {
-		ix = index_new(TOSYA_INDEX_MIN_BITS);
-		if (ix == NULL)
-			return false;
-		g_staging = ix;
-	}
-	if (index_insert(ix, dev, ino, s))
-		return true;
-	return index_put_wider();
-}
-
 void tosya_index_free_locked(void)
 {
 	struct tosya_index *ix = rcu_dereference_protected(
@@ -247,8 +188,6 @@ void tosya_index_free_locked(void)
 	rcu_assign_pointer(g_index, NULL);
 	synchronize_rcu();
 	kvfree(ix);
-	kvfree(g_staging);
-	g_staging = NULL;
 }
 /* TOSYA_SHADOW_END */
 #endif

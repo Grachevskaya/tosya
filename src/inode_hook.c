@@ -35,6 +35,7 @@ u32 tosya_encode_dev(dev_t s_dev)
 
 struct tosya_shadow *g_shadow[TOSYA_APK_MAX]; // installed, in use
 u32 g_shadow_n;
+static u32 g_shadow_stream_base;
 dev_t g_shadow_devs[TOSYA_SHADOW_DEV_MAX];
 u32 g_shadow_dev_n;
 DEFINE_MUTEX(g_shadow_lock);
@@ -83,11 +84,16 @@ static struct tosya_shadow *shadow_find(u32 dev, u64 ino)
 static struct tosya_shadow *shadow_find_locked(u32 dev, u64 ino)
 {
 	struct tosya_shadow *s = shadow_find(dev, ino);
+	u32 i;
 
 	if (s != NULL)
 		return s;
-	s = tosya_index_get_staging(dev, ino);
-	return (s != NULL && !s->parked) ? s : NULL;
+	for (i = g_shadow_stream_base; i < g_shadow_n; i++) {
+		s = g_shadow[i];
+		if (!s->parked && s->dev == dev && s->ino == ino)
+			return s;
+	}
+	return NULL;
 }
 
 /* Populate s->fops from the first matching inode; caller holds g_shadow_lock. */
@@ -128,11 +134,6 @@ static int shadow_arm(u32 dev, u64 ino, u32 uid)
 	s->ino = ino;
 	shadow_dev_add(dev);
 	g_shadow[g_shadow_n++] = s;
-	if (!tosya_index_put(s->dev, s->ino, s)) {
-		g_shadow_n--;
-		kfree(s);
-		return -ENOSPC;
-	}
 	return 0;
 }
 
@@ -178,15 +179,6 @@ static bool shadow_apply(struct inode *inode, bool locked)
 		return false;
 	dev = tosya_encode_dev(inode->i_sb->s_dev);
 	s = tosya_index_get(dev, inode->i_ino);
-	if (s == NULL && tosya_index_has_staging()) {
-		if (locked) {
-			s = shadow_find_locked(dev, inode->i_ino);
-		} else {
-			mutex_lock(&g_shadow_lock);
-			s = shadow_find_locked(dev, inode->i_ino);
-			mutex_unlock(&g_shadow_lock);
-		}
-	}
 	if (s == NULL)
 		return false;
 	cur = READ_ONCE(inode->i_fop);
@@ -312,36 +304,42 @@ void tosya_apk_shadow_sweep(void)
 	mutex_unlock(&g_shadow_lock);
 }
 
-int tosya_apk_stream(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
-		     u32 bytes)
+void tosya_apk_stream_lock(void)
 {
-	int rc;
+	mutex_lock(&g_shadow_lock);
+}
 
+void tosya_apk_stream_unlock(void)
+{
+	mutex_unlock(&g_shadow_lock);
+}
+
+int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
+			    u32 bytes)
+{
 	(void)bytes;
 	(void)path;
 
 	if (op == KAUX_OP_DEL) {
-		mutex_lock(&g_shadow_lock);
 		shadow_drop_id(dev, ino);
-		mutex_unlock(&g_shadow_lock);
 		return 0;
 	}
-
-	mutex_lock(&g_shadow_lock);
-	rc = shadow_arm(dev, ino, uid);
-	mutex_unlock(&g_shadow_lock);
-	return rc;
+	return shadow_arm(dev, ino, uid);
 }
 
-/* Sweep cached inodes, publish rebuilt cuckoo index, and RCU-free reclaimed records. */
+/* Publish rebuilt cuckoo index, sweep cached inodes, and RCU-free reclaimed records. */
 u32 tosya_apk_stream_finish(void)
 {
 	u32 i, left = 0, attached = 0;
 
+	mutex_lock(&g_shadow_lock);
+	tosya_index_rebuild_locked();
+	g_shadow_stream_base = g_shadow_n;
+	mutex_unlock(&g_shadow_lock);
+
 	tosya_apk_shadow_sweep();
 
 	mutex_lock(&g_shadow_lock);
-	tosya_index_rebuild_locked();
 	for (i = 0; i < g_shadow_n;) {
 		if (!g_shadow[i]->reclaimed) {
 			i++;
@@ -350,6 +348,7 @@ u32 tosya_apk_stream_finish(void)
 		kvfree_rcu(g_shadow[i], rcu);
 		g_shadow[i] = g_shadow[--g_shadow_n];
 	}
+	g_shadow_stream_base = g_shadow_n;
 	for (i = 0; i < g_shadow_n; i++)
 		if (!g_shadow[i]->parked) {
 			left++;
@@ -400,6 +399,7 @@ void __nocfi tosya_apk_remove(void)
 		g_shadow[i] = NULL;
 	}
 	g_shadow_n = 0;
+	g_shadow_stream_base = 0;
 	WRITE_ONCE(g_shadow_dev_n, 0);
 	tosya_index_free_locked();
 	mutex_unlock(&g_shadow_lock);

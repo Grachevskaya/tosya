@@ -43,9 +43,11 @@ extern struct dentry *tosya_lookup_fast_asm(void *nd, void *a1, void *a2);
 extern void tosya_unlock_inode_asm(struct inode *inode);
 extern void tosya_evict_asm(struct inode *inode);
 
-struct user_struct *tosya_find_user_slow(kuid_t uid);
+struct user_struct *tosya_find_user_untagged(kuid_t uid);
+struct user_struct *tosya_find_user_ruled(kuid_t uid, u32 app);
 int tosya_commit_creds_slow(struct cred *new);
-struct dentry *tosya_lookup_fast_slow(void *nd, void *a1, void *a2);
+struct dentry *tosya_lookup_fast_slow(void *nd, void *a1, void *a2,
+				      struct dir_guard *g, u32 app);
 void tosya_unlock_inode_slow(struct inode *inode);
 void tosya_evict_slow(struct inode *inode);
 
@@ -83,9 +85,16 @@ typedef int (*commit_creds_fn)(struct cred *);
 typedef struct dentry *(*lookup_fast_fn)(void *, void *, void *);
 typedef void (*inode_fn)(struct inode *);
 
-noinline __used struct user_struct *__nocfi tosya_find_user_slow(kuid_t uid)
+noinline __used struct user_struct *__nocfi tosya_find_user_untagged(kuid_t uid)
 {
-	const u32 replacement = policy_query((u32)__kuid_val(uid));
+	policy_tagless_note();
+	return ((find_user_fn)tosya_hooks_table[HOOK_FIND_USER].orig)(uid);
+}
+
+noinline __used struct user_struct *__nocfi tosya_find_user_ruled(kuid_t uid,
+								  u32 app)
+{
+	const u32 replacement = policy_query_ruled((u32)__kuid_val(uid), app);
 	const u32 query =
 		(u32)tosya_select(replacement, __kuid_val(uid), replacement);
 	struct user_struct *real =
@@ -248,18 +257,10 @@ confirmed:
 
 static u32 g_nd_last_off;
 
-noinline __used struct dentry *__nocfi tosya_lookup_fast_slow(void *nd,
-							      void *a1,
-							      void *a2)
+noinline __used struct dentry *__nocfi tosya_lookup_fast_slow(
+	void *nd, void *a1, void *a2, struct dir_guard *g, u32 app)
 {
-	struct dentry *parent = *(struct dentry **)((u8 *)nd + 8);
-	struct inode *dir = d_backing_inode(parent);
-	const struct inode_operations *iop = dir ? READ_ONCE(dir->i_op) : NULL;
-
-	if (likely((unsigned long)iop - (unsigned long)g_dir_pool <
-		   READ_ONCE(g_dir_pool_bytes)))
-		tosya_dir_walk_qstr((struct dir_guard *)iop,
-				    (struct qstr *)((u8 *)nd + g_nd_last_off));
+	tosya_dir_walk_qstr(g, app, (struct qstr *)((u8 *)nd + g_nd_last_off));
 	return ((lookup_fast_fn)tosya_hooks_table[HOOK_LOOKUP_FAST].orig)(
 		nd, a1, a2);
 }
@@ -302,27 +303,34 @@ int hooks_install(void)
 	}
 
 	if (tosya_hooks_table[HOOK_FIND_USER].patched > 0) {
-		tosya_status_set_uid_tier("callsite find_user");
+		tosya_status_add_flags(KAUX_F_FIND_USER);
 	} else {
-		tosya_status_set_uid_tier(NULL);
 		tosya_status_note(-ENODEV);
 		pr_err("tosya: find_user callsite hook did not install\n");
 	}
 
 	if (tosya_hooks_table[HOOK_COMMIT_CREDS].patched > 0) {
-		tosya_status_set_setuid_tier("callsite commit_creds");
+		tosya_status_add_flags(KAUX_F_COMMIT_CREDS);
 	} else {
-		tosya_status_set_setuid_tier(NULL);
 		tosya_status_note(-ENODEV);
 		pr_err("tosya: commit_creds callsite hook did not install\n");
 	}
 
-	if (tosya_hooks_table[HOOK_LOOKUP_FAST].patched == 0)
+	if (tosya_hooks_table[HOOK_LOOKUP_FAST].patched > 0) {
+		tosya_status_add_flags(KAUX_F_LOOKUP_FAST);
+	} else {
 		pr_warn("tosya: the fast walk is not filtered\n");
-	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched == 0)
+	}
+	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0) {
+		tosya_status_add_flags(KAUX_F_UNLOCK_INODE);
+	} else {
 		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
-	if (tosya_hooks_table[HOOK_EVICT].patched == 0)
+	}
+	if (tosya_hooks_table[HOOK_EVICT].patched > 0) {
+		tosya_status_add_flags(KAUX_F_EVICT);
+	} else {
 		pr_warn("tosya: the inode reclaim hook is not in place; records are never given back\n");
+	}
 
 	if (tosya_hooks_table[HOOK_FIND_USER].patched == 0 &&
 	    tosya_hooks_table[HOOK_COMMIT_CREDS].patched == 0)

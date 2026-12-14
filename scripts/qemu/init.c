@@ -105,15 +105,14 @@ static int status_read(unsigned int *inodes, unsigned int *offered,
 	for (; left > 0; left -= NLA_ALIGN(a->nla_len),
 			 a = (void *)((char *)a + NLA_ALIGN(a->nla_len))) {
 		if ((a->nla_type & NLA_TYPE_MASK) == 2 &&
-		    a->nla_len >= NLA_HDRLEN + 144) {
-			const unsigned int *st =
+		    a->nla_len >= NLA_HDRLEN + sizeof(struct kaux_status)) {
+			const struct kaux_status *st =
 				(const void *)((char *)a + NLA_HDRLEN);
-			*inodes = st[8];
-			*offered = st[9];
-			// apk_updates is the field after last_error, which is signed and a field of its own.
-			*updates = st[13];
-			g_failed = st[10];
-			g_failed_total = st[11];
+			*inodes = st->apk_inodes;
+			*offered = st->apk_offered;
+			*updates = st->apk_updates;
+			g_failed = st->apk_failed;
+			g_failed_total = st->apk_failed_total;
 			return 0;
 		}
 	}
@@ -192,21 +191,14 @@ static int push_policy(const unsigned int *pairs, int npairs)
 	int got;
 
 	/*
-	 * One record is {op, caller, target, flags}, sixteen bytes: the kernel appends caller and target to
-	 * its pair buffer and hands the flattened pairs to both halves.
+	 * One record is {caller, target}, eight bytes: the kernel appends the pairs directly to its
+	 * pair buffer and hands them to both halves.
 	 */
 	memcpy(blob, &count, 4);
 	for (int i = 0; i < npairs; i++) {
-		unsigned int op = 0u; /* KAUX_OP_ADD */
-		unsigned int flags = 0u;
-
-		memcpy(blob + at, &op, 4);
-		at += 4;
 		memcpy(blob + at, &pairs[i * 2], 4);
 		at += 4;
 		memcpy(blob + at, &pairs[i * 2 + 1], 4);
-		at += 4;
-		memcpy(blob + at, &flags, 4);
 		at += 4;
 	}
 	send_cmd(CMD_BEGIN, &kind, 4);

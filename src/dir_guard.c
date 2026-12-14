@@ -131,18 +131,14 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 }
 
 /*
- * Direct lookup_fast() entry for already-confirmed protected parents: @g is
- * (struct dir_guard *)dir->i_op from the pool range check, so zero guard
- * lookup is needed.
+ * Direct lookup_fast() entry for already-confirmed protected parents: @g and
+ * @app were already resolved by hooks_asm.S, so zero guard/tag lookup is needed.
  */
-void tosya_dir_walk_qstr(struct dir_guard *g, struct qstr *last)
+void tosya_dir_walk_qstr(struct dir_guard *g, u32 app, struct qstr *last)
 {
-	const u32 app = dir_caller_app();
 	const u8 *mask_bytes = last->name;
 	u32 mask_hash = last->hash;
 
-	if (unlikely(app == POLICY_ID_NONE))
-		return;
 	rcu_read_lock();
 	(void)dir_walk_guarded(g, app, last, &mask_bytes, &mask_hash);
 	last->name = mask_bytes;
@@ -227,10 +223,11 @@ static struct dir_names *dir_names_alloc(u32 pair_bits)
 	size_t total;
 	u8 *p;
 
-	/* The names, a zeroed TOSYA_NAME_MAX tail, and the publish-time pair table. */
+	/* The names, a zeroed TOSYA_NAME_MAX tail, shared group_map, and pair table. */
 	total = sizeof(*s) + 8u;
 	total += (size_t)ent_n * sizeof(struct dir_ent) + 8u;
 	total += (size_t)(1u << pair_bits) * sizeof(u32) + 8u;
+	total += DIR_GROUPS_BYTES + 8u;
 	total += (size_t)g_dir_stage_names_n + TOSYA_NAME_MAX + 8u;
 	s = kvzalloc(total, GFP_KERNEL);
 	if (s == NULL)
@@ -240,6 +237,8 @@ static struct dir_names *dir_names_alloc(u32 pair_bits)
 	p = DIR_ALIGN(p + (size_t)ent_n * sizeof(struct dir_ent));
 	s->pair = (u32 *)p;
 	p = DIR_ALIGN(p + (size_t)(1u << pair_bits) * sizeof(u32));
+	s->group_map = (u16 *)p;
+	p = DIR_ALIGN(p + DIR_GROUPS_BYTES);
 	s->arena = p;
 	s->pair_bits = pair_bits;
 	s->arena_bytes = g_dir_stage_names_n;
@@ -343,7 +342,7 @@ static bool dir_names_fill(struct dir_names *s)
 	kvfree(seen);
 	s->nent = nent;
 	s->arena_bytes = names_bytes;
-	return true;
+	return dir_names_group_build(s);
 }
 
 static struct dir_names *dir_names_build(void)
@@ -361,6 +360,7 @@ static struct dir_names *dir_names_build(void)
 			return NULL;
 		if (dir_names_fill(s))
 			return s;
+		kvfree(s->gpairs);
 		kvfree(s);
 		pair_bits++;
 	}
@@ -469,8 +469,11 @@ int dir_names_apply(void)
 	dir_guards_index(s);
 	for (i = 0; i < (TOSYA_APP_SPAN + 63u) / 64u; i++)
 		WRITE_ONCE(g_dir_callers[i], next_bm[i]);
-	if (old != NULL)
+	if (old != NULL) {
+		kvfree(old->gpairs);
+		old->gpairs = NULL;
 		kvfree_rcu(old, rcu);
+	}
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
 	return 0;
@@ -496,8 +499,11 @@ void dir_guard_remove_all(void)
 	old = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, NULL);
-	if (old != NULL)
+	if (old != NULL) {
+		kvfree(old->gpairs);
+		old->gpairs = NULL;
 		kvfree_rcu(old, rcu);
+	}
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
 	synchronize_rcu();

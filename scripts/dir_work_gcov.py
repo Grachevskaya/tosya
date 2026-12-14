@@ -30,7 +30,7 @@ WANTED = (
     ("walk_last_calls",
      "bool tosya_dir_walk_last(struct dentry *parent,", 1),
     ("index_build_calls", "struct dir_index *dir_index_build(", 1),
-    ("index_publish_calls", "ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);", 1),
+    ("index_publish_calls", "const u32 nh = dir_vfs_hash(parent, name, e->len);", 1),
     ("pool_check", "if (off >= READ_ONCE(g_dir_pool_bytes))", 1),
     ("caller_gate", "if (grp == DIR_GROUP_NONE)", 1),
 )

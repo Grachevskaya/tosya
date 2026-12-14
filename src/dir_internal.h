@@ -38,9 +38,14 @@ struct dir_names {
 	u32 pair_bits;
 	u32 arena_bytes;
 	u32 key_words[4];
+	u32 ngpairs;
+	u16 wild_group;
+	u16 ngroups;
 	struct dir_ent *ent; // [nent]
 	u32 *pair; // [1 << pair_bits], DIR_PAIR_MAKE(app, ent + 1), 0 = empty
 	u8 *arena; // name bytes + zeroed TOSYA_NAME_MAX tail
+	u16 *group_map; // [TOSYA_APP_SPAN] shared across all parent dir_index instances
+	u32 *gpairs; // [ngpairs] deduplicated DIR_PAIR_MAKE(group_id, ent + 1)
 	struct rcu_head rcu;
 };
 
@@ -82,11 +87,14 @@ struct dir_index {
 	u16 wild_group; // group id for caller-0 wildcard rules, or DIR_GROUP_NONE
 	u16 ngroups;
 	struct dir_slot *slot; // [1 << bits]
-	u16 *group; // [TOSYA_APP_SPAN] caller app -> deduplicated rule-set group id
-	struct dir_key *name_key; // [nent]
-	struct dir_mask_val *mask; // [nent] stored mask pointer + hash(M)
-	u32 *mask_len; // [nent]
-	u32 *name_hash; // [nent] full_name_hash(parent, name)
+	const u16 *
+		group; // shared [TOSYA_APP_SPAN] map owned by published dir_names
+#ifndef __KERNEL__
+	struct dir_key *name_key; // [nent] host-test inspection only
+	struct dir_mask_val *mask; // [nent] host-test inspection only
+	u32 *mask_len; // [nent] host-test inspection only
+	u32 *name_hash; // [nent] host-test inspection only
+#endif
 	struct rcu_head rcu;
 };
 
@@ -318,6 +326,7 @@ static inline u32 dir_index_hidden(const struct dir_index *ix, u32 app,
 }
 
 void dir_index_free(struct dir_index *ix);
+bool dir_names_group_build(struct dir_names *set);
 struct dir_index *dir_index_build(const struct dir_names *set,
 				  const struct dentry *parent);
 void dir_guards_index(struct dir_names *set);

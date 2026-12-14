@@ -116,7 +116,7 @@ struct dentry;
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash);
 /* Direct lookup_fast() entry for already-confirmed protected parent guards. */
-void tosya_dir_walk_qstr(struct dir_guard *g, struct qstr *last);
+void tosya_dir_walk_qstr(struct dir_guard *g, u32 app, struct qstr *last);
 u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
 
@@ -148,8 +148,10 @@ static __always_inline bool tosya_shadow_dev_match(dev_t s_dev)
 bool tosya_apk_shadow_apply(struct inode *inode);
 void tosya_apk_shadow_reclaim(struct inode *inode);
 void tosya_apk_shadow_sweep(void);
-int tosya_apk_stream(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
-		     u32 bytes);
+void tosya_apk_stream_lock(void);
+void tosya_apk_stream_unlock(void);
+int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
+			    u32 bytes);
 u32 tosya_apk_stream_finish(void);
 
 void tosya_tag_name(u32 app);
@@ -225,29 +227,19 @@ static __always_inline u64 tosya_select(u64 when_true, u64 when_false,
 #endif
 }
 
-/* Fast-path UID hiding check; inlines the common nprobe == 1 lookup. */
-static __always_inline u32 policy_query(uid_t target)
+/*
+ * Ruled-caller UID hiding check; caller has already verified tag != 0,
+ * target >= POLICY_APP_ID_MIN, app < POLICY_APP_ID_SPAN, and g_uid_callers[app].
+ */
+static __always_inline u32 policy_query_ruled(u32 target, u32 app)
 {
-	const u32 tag_app = tosya_tag_app();
-	const u32 app =
-		tag_app -
-		1u; // the tag carries the app id + 1; the tables are indexed by the id
 	const struct policy_hot *hot;
 	u32 cid, res;
 
-	if (unlikely(tag_app == 0)) {
-		policy_tagless_note();
-		return 0;
-	}
-	if (unlikely((u32)target < POLICY_APP_ID_MIN))
-		return 0;
-	if (likely(app < POLICY_APP_ID_SPAN &&
-		   !tosya_caller_active(g_uid_callers, app)))
-		return 0;
-	if (likely((u32)target < 100000u)) {
-		if ((u32)target == app + POLICY_APP_ID_MIN)
+	if (likely(target < 100000u)) {
+		if (target == app + POLICY_APP_ID_MIN)
 			return 0;
-	} else if ((u32)target % 100000u == app + POLICY_APP_ID_MIN) {
+	} else if (target % 100000u == app + POLICY_APP_ID_MIN) {
 		return 0;
 	}
 	rcu_read_lock();
@@ -259,13 +251,12 @@ static __always_inline u32 policy_query(uid_t target)
 		return 0;
 	}
 	if (likely(hot->nprobe == 1u)) {
-		const u32 t = (u32)target;
-		const u32 h = t ^ (t >> 15);
+		const u32 h = target ^ (target >> 15);
 		const u32 sub = h & (POLICY_WAY - 1);
 		const u32 unit = (h >> 3) & hot->nlines_mask;
 		const struct uid_pair *sl =
 			&hot->tgt[(size_t)unit * POLICY_WAY + sub];
-		const u32 eq = (sl->target == t);
+		const u32 eq = (sl->target == target);
 		u32 bit, hit, wild;
 
 		if (likely(hot->nmask_words == 1u)) {
@@ -283,13 +274,31 @@ static __always_inline u32 policy_query(uid_t target)
 		}
 		hit = eq & bit & (cid != POLICY_ID_NONE);
 		wild = eq & ((u32)sl->flags >> 15);
-		res = (u32)tosya_select((u64)(t | POLICY_UID_MASK_BIT), (u64)0,
-					hit | wild);
+		res = (u32)tosya_select((u64)(target | POLICY_UID_MASK_BIT),
+					(u64)0, hit | wild);
 	} else {
-		res = policy_lookup_slow(target, hot, cid);
+		res = policy_lookup_slow((uid_t)target, hot, cid);
 	}
 	rcu_read_unlock();
 	return res;
+}
+
+/* Full UID hiding check (used by host tests and direct callers). */
+static __always_inline u32 policy_query(uid_t target)
+{
+	const u32 tag_app = tosya_tag_app();
+	const u32 app = tag_app - 1u;
+
+	if (unlikely(tag_app == 0)) {
+		policy_tagless_note();
+		return 0;
+	}
+	if (unlikely((u32)target < POLICY_APP_ID_MIN))
+		return 0;
+	if (likely(app < POLICY_APP_ID_SPAN &&
+		   !tosya_caller_active(g_uid_callers, app)))
+		return 0;
+	return policy_query_ruled((u32)target, app);
 }
 
 // The first bytes of a symbol about to be copied, when the debug key is on.
@@ -306,8 +315,7 @@ void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid);
  */
 struct kaux_status;
 void tosya_status_get(struct kaux_status *out);
-void tosya_status_set_uid_tier(const char *name);
-void tosya_status_set_setuid_tier(const char *name);
+void tosya_status_add_flags(unsigned int flags);
 void tosya_status_set_apks(unsigned int inodes, unsigned int expected,
 			   unsigned int failed);
 void tosya_status_set_hidden(unsigned int names, unsigned int guards);

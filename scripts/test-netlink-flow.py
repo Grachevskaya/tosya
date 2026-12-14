@@ -51,7 +51,10 @@ static u32 seen_dev; static u64 seen_ino;
 static int kaux_version(struct genl_info *i) { return 0; }
 static int kaux_blob(struct genl_info *i, const u32 **p, u32 *len) { *p=i->data; *len=i->len; return (*len<4 || *len%4) ? -EINVAL : 0; }
 static int policy_apply(const u32 *p,u32 n) { (void)p; if (policy_rc) return policy_rc; policy_n=n; return 0; }
-static int tosya_apk_stream(u32 op,u32 uid,u32 dev,u64 ino,const char *path,u32 len) { (void)op;(void)uid;(void)path;(void)len; seen_dev=dev; seen_ino=ino; return !ino ? -EINVAL : 0; }
+static int g_apk_stream_locked;
+static void tosya_apk_stream_lock(void) { assert(!g_apk_stream_locked); g_apk_stream_locked = 1; }
+static void tosya_apk_stream_unlock(void) { assert(g_apk_stream_locked); g_apk_stream_locked = 0; }
+static int tosya_apk_stream_locked(u32 op,u32 uid,u32 dev,u64 ino,const char *path,u32 len) { assert(g_apk_stream_locked); (void)op;(void)uid;(void)path;(void)len; seen_dev=dev; seen_ino=ino; return !ino ? -EINVAL : 0; }
 static u32 tosya_apk_stream_finish(void) { return 1; }
 static void tosya_status_set_apks(u32 left,u32 offered,u32 failed) { (void)left;(void)offered; status_calls++; last_failed=failed; }
 static void tosya_status_inc_policy_updates(void) { policy_updates++; }
@@ -84,8 +87,9 @@ static int end_flags(u32 owner, u32 flags) {
 }
 static int end(u32 owner) { return end_flags(owner, 0u); }
 int main(void) {
-  _Static_assert(sizeof(struct kaux_status)==164,"status ABI");
-  _Static_assert(KAUX_FAMILY_VERSION==8u,"family version 8");
+  _Static_assert(sizeof(struct kaux_status)==84,"status ABI");
+  _Static_assert(sizeof(struct kaux_policy_rec)==8,"policy rec ABI");
+  _Static_assert(KAUX_FAMILY_VERSION==9u,"family version 9");
   u32 token[]={4,0x03020100,0x87868584,0x0b0a0908,0xfffefdfc};
   assert(begin(7,KAUX_KIND_TOKEN)==0);
   assert(begin(8,KAUX_KIND_POLICY)==-EBUSY);
@@ -107,11 +111,14 @@ int main(void) {
   assert(status_calls==0);
   policy_n=99;
   assert(begin(7,KAUX_KIND_POLICY)==0 && end(7)==0 && policy_n==0 && policy_updates==1 && n_reapply==2);
+  /* 8-byte policy records copy directly into g_policy. */
+  u32 pol[]={2, 10123, 10124, 10123, 10125};
+  assert(begin(7,KAUX_KIND_POLICY)==0 && batch(7,pol,5)==0 && end(7)==0 && policy_n==2 && policy_updates==2 && n_reapply==3);
   /* Deferred dir reapply skips intermediate reapply when NAMES follows. */
-  assert(begin(7,KAUX_KIND_POLICY)==0 && end_flags(7, KAUX_END_F_DEFER_DIR)==0 && policy_updates==2 && n_reapply==2);
+  assert(begin(7,KAUX_KIND_POLICY)==0 && end_flags(7, KAUX_END_F_DEFER_DIR)==0 && policy_updates==3 && n_reapply==3);
   /* Rejected policy returns error and preserves previous uid_pairs and policy_updates. */
   policy_rc = -ENOSPC;
-  assert(begin(7,KAUX_KIND_POLICY)==0 && end(7)==-ENOSPC && policy_updates==2 && n_reapply==2);
+  assert(begin(7,KAUX_KIND_POLICY)==0 && end(7)==-ENOSPC && policy_updates==3 && n_reapply==3);
   policy_rc = 0;
   u32 record[]={1,KAUX_OP_ADD,10123,64820,0xabcdef01,0x12345678,4,0x006b7061};
   assert(begin(7,KAUX_KIND_APKS)==0 && batch(7,record,8)==0 && end(7)==0);
@@ -132,9 +139,9 @@ int main(void) {
   jiffies += 6*HZ;
   assert(begin(9,KAUX_KIND_TOKEN)==0); // abandoned stream expires
   assert(batch(9,token,5)==0 && end(9)==0);
-  assert(!g_stream_lock && !g_apply_lock);
+  assert(!g_stream_lock && !g_apply_lock && !g_apk_stream_locked);
   free(g_policy);
-  puts("PASS production netlink handlers: v8 ABI, token reapply, defer dir, policy error propagation, owner isolation, timeout, malformed batch, unknown kind, retired names kind, empty policy, 64-bit APK identity, negative END ack, hidden-name stream");
+  puts("PASS production netlink handlers: v9 ABI, 8B policy rec, token reapply, defer dir, policy error propagation, owner isolation, timeout, malformed batch, unknown kind, retired names kind, empty policy, 64-bit APK identity, negative END ack, hidden-name stream");
 }
 '''
 file = out / 'probe.c'

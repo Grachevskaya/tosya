@@ -6,7 +6,7 @@
  *   KAUX_CMD_BEGIN    blob = struct kaux_begin (POLICY / APKS / TOKEN / NAMES)
  *   KAUX_CMD_BATCH    blob = struct kaux_batch + self-delimited records
  *   KAUX_CMD_END      optional blob = struct kaux_end (commits staged set / rebuilds index)
- *   KAUX_CMD_STATUS   -> reply: KAUX_ATTR_STATUS = struct kaux_status (164 bytes)
+ *   KAUX_CMD_STATUS   -> reply: KAUX_ATTR_STATUS = struct kaux_status (84 bytes)
  *   KAUX_CMD_REFRESH  re-scan protected parent directories
  *
  * Little-endian, 4-byte aligned, no packing.
@@ -21,7 +21,7 @@
 #endif
 
 #define KAUX_FAMILY_NAME "tosya"
-#define KAUX_FAMILY_VERSION 8u
+#define KAUX_FAMILY_VERSION 9u
 
 // One attribute carries the payload in either direction.
 enum {
@@ -92,14 +92,12 @@ struct kaux_apk_rec {
 };
 #define KAUX_APK_REC_WORDS 6u
 
-// One policy line: the caller, its target, and the verdict's own bits.
+// One policy line: (caller, target) uid pair.
 struct kaux_policy_rec {
-	unsigned int op; // KAUX_OP_*
 	unsigned int caller;
 	unsigned int target;
-	unsigned int flags;
 };
-#define KAUX_POLICY_REC_WORDS 4u
+#define KAUX_POLICY_REC_WORDS 2u
 
 /* One hidden name: who may not see it (0 = every caller, otherwise an app uid), and the bytes
  * that follow this head, zero padded to a four byte boundary. */
@@ -117,10 +115,6 @@ struct kaux_status {
 	unsigned int size; // sizeof(struct kaux_status)
 	unsigned int version; // KAUX_FAMILY_VERSION
 	unsigned int flags; // KAUX_F_*
-	unsigned int native; // legacy wire field (0 for callsite hooks)
-	unsigned int native_expected;
-	unsigned int compat; // legacy wire field (0 for callsite hooks)
-	unsigned int compat_expected;
 	unsigned int apk_inodes;
 	unsigned int apk_offered;
 	unsigned int apk_failed; // last apply
@@ -132,8 +126,6 @@ struct kaux_status {
 	unsigned int hidden_failed;
 	unsigned int va_bits; // build-time CONFIG_ARM64_VA_BITS
 	unsigned int page_shift; // build-time PAGE_SHIFT
-	char uid_tier[32];
-	char setuid_tier[32];
 	unsigned int token[4];
 	unsigned int policy_updates;
 	unsigned int names_updates;
@@ -141,13 +133,16 @@ struct kaux_status {
 // the protocol's marker; "kaux" as bytes, kept as it is
 #define KAUX_STATUS_MAGIC 0x7875616bu
 
-#define KAUX_F_NATIVE 0x1u
-#define KAUX_F_COMPAT 0x2u
-#define KAUX_F_SETUID 0x4u
+/* The five hooks' installation report: one bit each, set as that hook's callsites install. */
+#define KAUX_F_FIND_USER 0x1u
+#define KAUX_F_COMMIT_CREDS 0x2u
+#define KAUX_F_LOOKUP_FAST 0x4u
+#define KAUX_F_UNLOCK_INODE 0x8u
+#define KAUX_F_EVICT 0x10u
 // the last stream left every entry in place
-#define KAUX_F_APKS 0x8u
+#define KAUX_F_APKS 0x20u
 // the directory guard is protecting at least one parent
-#define KAUX_F_HIDDEN 0x10u
+#define KAUX_F_HIDDEN 0x40u
 
 KAUX_STATIC_ASSERT(sizeof(struct kaux_begin) == 4,
 		   "kaux_begin is the wire image");
@@ -156,11 +151,11 @@ KAUX_STATIC_ASSERT(sizeof(struct kaux_batch) == 4,
 		   "kaux_batch is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_apk_rec) == 24,
 		   "kaux_apk_rec is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_policy_rec) == 16,
+KAUX_STATIC_ASSERT(sizeof(struct kaux_policy_rec) == 8,
 		   "kaux_policy_rec is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_name_rec) == 12,
 		   "kaux_name_rec is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 164,
+KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 84,
 		   "kaux_status is the wire image");
 
 #endif

@@ -59,7 +59,7 @@ SYM_FUNC_START(tosya_find_user_asm)
 	mrs	x9, sp_el0
 	ldr	x9, [x9]
 	ubfx	x9, x9, #40, #14
-	cbz	x9, .Lfu_slow
+	cbz	x9, .Lfu_untagged
 	mov	w11, #TOSYA_APP_MIN
 	cmp	w0, w11
 	b.lo	.Lfu_orig
@@ -71,14 +71,17 @@ SYM_FUNC_START(tosya_find_user_asm)
 	lsr	x12, x10, #6
 	ldr	x11, [x11, x12, lsl #3]
 	lsr	x11, x11, x10
-	tbnz	x11, #0, .Lfu_slow
+	tbnz	x11, #0, .Lfu_ruled
 .Lfu_orig:
 	adrp	x16, tosya_hooks_table
 	add	x16, x16, :lo12:tosya_hooks_table
 	ldr	x16, [x16, #OFF_ORIG(HOOK_FIND_USER)]
 	br	x16
-.Lfu_slow:
-	b	tosya_find_user_slow
+.Lfu_untagged:
+	b	tosya_find_user_untagged
+.Lfu_ruled:
+	mov	w1, w10
+	b	tosya_find_user_ruled
 SYM_FUNC_END(tosya_find_user_asm)
 
 /*
@@ -121,6 +124,8 @@ SYM_FUNC_START(tosya_lookup_fast_asm)
 	ldr	x16, [x16, #OFF_ORIG(HOOK_LOOKUP_FAST)]
 	br	x16
 .Llf_slow:
+	add	x3, x13, x14			// g = (struct dir_guard *)iop
+	mov	w4, w10				// app = tag - 1
 	b	tosya_lookup_fast_slow
 SYM_FUNC_END(tosya_lookup_fast_asm)
 

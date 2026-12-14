@@ -29,25 +29,9 @@ void tosya_status_get(struct kaux_status *out)
 	out->version = KAUX_FAMILY_VERSION;
 }
 
-static void set_name(char *dst, size_t len, const char *src)
+void tosya_status_add_flags(unsigned int flags)
 {
-	if (src && *src) {
-		strscpy(dst, src, len);
-		return;
-	}
-	dst[0] = '\0';
-}
-
-void tosya_status_set_uid_tier(const char *name)
-{
-	set_name(g_status.uid_tier, sizeof(g_status.uid_tier), name);
-}
-
-void tosya_status_set_setuid_tier(const char *name)
-{
-	set_name(g_status.setuid_tier, sizeof(g_status.setuid_tier), name);
-	if (name && *name)
-		g_status.flags |= KAUX_F_SETUID;
+	g_status.flags |= flags;
 }
 
 void tosya_status_set_apks(unsigned int inodes, unsigned int expected,

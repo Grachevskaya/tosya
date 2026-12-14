@@ -116,22 +116,6 @@ struct dir_group_meta {
 	u32 len;
 };
 
-struct dir_group_plan {
-	u16 *group_map; // [TOSYA_APP_SPAN]
-	u32 *gpairs; // DIR_PAIR_MAKE(group_id, ent + 1)
-	u32 ngpairs;
-	u16 wild_group;
-	u16 ngroups;
-};
-
-static void dir_group_plan_free(struct dir_group_plan *p)
-{
-	kvfree(p->group_map);
-	kvfree(p->gpairs);
-	p->group_map = NULL;
-	p->gpairs = NULL;
-}
-
 static u64 dir_ent_list_hash(const u32 *ents, u32 n)
 {
 	u64 h = 0xcbf29ce484222325ull ^ ((u64)n << 32);
@@ -146,11 +130,10 @@ static u64 dir_ent_list_hash(const u32 *ents, u32 n)
 
 /*
  * Fold callers with identical hidden-entry sets (with wildcard entries pre-merged)
- * into shared group_ids so the cuckoo table scales with unique rule templates
- * rather than total caller count, and hot-path queries need only one lookup.
+ * into shared group_ids once per published dir_names set. All protected parent
+ * directories share set->group_map and set->gpairs.
  */
-static bool dir_group_plan_build(const struct dir_names *set,
-				 struct dir_group_plan *plan)
+bool dir_names_group_build(struct dir_names *set)
 {
 	const u32 slots = 1u << set->pair_bits;
 	const u32 npairs = dir_pair_count(set);
@@ -160,13 +143,12 @@ static bool dir_group_plan_build(const struct dir_names *set,
 	u32 i, gcap = 0;
 	bool ok = false;
 
-	memset(plan, 0, sizeof(*plan));
-	plan->wild_group = DIR_GROUP_NONE;
-	plan->group_map = kvzalloc(DIR_GROUPS_BYTES, GFP_KERNEL);
-	if (plan->group_map == NULL)
-		return false;
+	set->wild_group = DIR_GROUP_NONE;
+	set->ngroups = 0;
+	set->ngpairs = 0;
+	set->gpairs = NULL;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
-		plan->group_map[i] = DIR_GROUP_NONE;
+		set->group_map[i] = DIR_GROUP_NONE;
 	if (npairs == 0u)
 		return true;
 
@@ -203,7 +185,6 @@ static bool dir_group_plan_build(const struct dir_names *set,
 	if (nraw > 1u)
 		dir_sort_u32(raw, nraw);
 
-	/* Worst-case upper bound on unique groups: 1 (wild) + distinct apps. */
 	gcap = nraw + 1u;
 	metas = kvzalloc((size_t)gcap * sizeof(*metas), GFP_KERNEL);
 	nents_cap = npairs + nwild;
@@ -214,16 +195,16 @@ static bool dir_group_plan_build(const struct dir_names *set,
 		goto out;
 
 	if (nwild > 0u) {
-		const u16 wg = plan->ngroups++;
+		const u16 wg = set->ngroups++;
 
 		metas[wg].hash = dir_ent_list_hash(wild, nwild);
 		metas[wg].off = nents_used;
 		metas[wg].len = nwild;
 		memcpy(gents + nents_used, wild, (size_t)nwild * sizeof(u32));
 		nents_used += nwild;
-		plan->wild_group = wg;
+		set->wild_group = wg;
 		for (i = 0; i < TOSYA_APP_SPAN; i++)
-			plan->group_map[i] = wg;
+			set->group_map[i] = wg;
 	}
 
 	i = 0;
@@ -235,7 +216,6 @@ static bool dir_group_plan_build(const struct dir_names *set,
 		while (j < nraw && DIR_PAIR_APP(raw[j]) == app)
 			j++;
 		a_end = j;
-		/* Merge sorted app entries with sorted wild entries. */
 		ia = i;
 		iw = 0;
 		while (ia < a_end || iw < nwild) {
@@ -265,14 +245,14 @@ static bool dir_group_plan_build(const struct dir_names *set,
 				merged[nm++] = v;
 		}
 		h = dir_ent_list_hash(merged, nm);
-		for (g = 0; g < plan->ngroups; g++) {
+		for (g = 0; g < set->ngroups; g++) {
 			if (metas[g].len == nm && metas[g].hash == h &&
 			    memcmp(gents + metas[g].off, merged,
 				   (size_t)nm * sizeof(u32)) == 0)
 				break;
 		}
-		if (g == plan->ngroups) {
-			if (plan->ngroups >= DIR_GROUP_NONE)
+		if (g == set->ngroups) {
+			if (set->ngroups >= DIR_GROUP_NONE)
 				goto out;
 			if (nents_used + nm > nents_cap) {
 				u32 next_cap = nents_cap * 2u;
@@ -296,22 +276,22 @@ static bool dir_group_plan_build(const struct dir_names *set,
 			memcpy(gents + nents_used, merged,
 			       (size_t)nm * sizeof(u32));
 			nents_used += nm;
-			plan->ngroups++;
+			set->ngroups++;
 		}
-		plan->group_map[app] = (u16)g;
+		set->group_map[app] = (u16)g;
 		i = a_end;
 	}
 
 	if (nents_used > 0u) {
 		u32 g, k;
 
-		plan->gpairs =
+		set->gpairs =
 			kvzalloc((size_t)nents_used * sizeof(u32), GFP_KERNEL);
-		if (plan->gpairs == NULL)
+		if (set->gpairs == NULL)
 			goto out;
-		for (g = 0; g < plan->ngroups; g++) {
+		for (g = 0; g < set->ngroups; g++) {
 			for (k = 0; k < metas[g].len; k++)
-				plan->gpairs[plan->ngpairs++] = DIR_PAIR_MAKE(
+				set->gpairs[set->ngpairs++] = DIR_PAIR_MAKE(
 					g, gents[metas[g].off + k] + 1u);
 		}
 	}
@@ -322,17 +302,15 @@ out:
 	kvfree(merged);
 	kvfree(wild);
 	kvfree(raw);
-	if (!ok)
-		dir_group_plan_free(plan);
 	return ok;
 }
 
 /*
  * Lay @set out in @ix using 2-bucket cuckoo hashing with ph_a1/ph_a2 over the
- * deduplicated rule-set groups in @plan.
+ * deduplicated rule-set groups already built on @set.
  */
 static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
-			  const struct dir_group_plan *plan,
+			  struct dir_key *name_key, struct dir_mask_val *masks,
 			  const struct dentry *parent)
 {
 	const u32 nent = set->nent;
@@ -342,30 +320,32 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		const struct dir_ent *e = &set->ent[i];
 		const u8 *name = set->arena + e->name_off;
 		const u8 *mask;
+		const u32 nh = dir_vfs_hash(parent, name, e->len);
 
 		if (dir_mask_pool_get(set, (u32)e->hash, e->len, &mask) != 0)
 			return DIR_FILL_FATAL;
+		name_key[i] = dir_key_make(set->key0, set->key1, nh, e->len,
+					   dir_head8(name, e->len),
+					   dir_tail8(name, e->len));
+		masks[i].hash = dir_vfs_hash(parent, mask, e->len);
+		masks[i].ptr = mask;
+#ifndef __KERNEL__
 		ix->mask_len[i] = e->len;
-		ix->name_hash[i] = dir_vfs_hash(parent, name, e->len);
-		ix->name_key[i] = dir_key_make(set->key0, set->key1,
-					       ix->name_hash[i], e->len,
-					       dir_head8(name, e->len),
-					       dir_tail8(name, e->len));
-		ix->mask[i].hash = dir_vfs_hash(parent, mask, e->len);
-		ix->mask[i].ptr = mask;
+		ix->name_hash[i] = nh;
+#endif
 	}
-	memcpy(ix->group, plan->group_map, DIR_GROUPS_BYTES);
-	ix->wild_group = plan->wild_group;
-	ix->ngroups = plan->ngroups;
-	for (i = 0; i < plan->ngpairs; i++) {
-		const u32 pair = plan->gpairs[i];
+	ix->group = set->group_map;
+	ix->wild_group = set->wild_group;
+	ix->ngroups = set->ngroups;
+	for (i = 0; i < set->ngpairs; i++) {
+		const u32 pair = set->gpairs[i];
 		const u32 grp = DIR_PAIR_APP(pair);
 		const u32 ent = DIR_PAIR_ENT(pair) - 1u;
 		struct dir_slot cur;
 
-		cur.key = dir_pair_key(&ix->name_key[ent], grp);
-		cur.mask_ptr = ix->mask[ent].ptr;
-		cur.mask_hash = ix->mask[ent].hash;
+		cur.key = dir_pair_key(&name_key[ent], grp);
+		cur.mask_ptr = masks[ent].ptr;
+		cur.mask_hash = masks[ent].hash;
 		cur.ent = ent + 1u;
 		if (!dir_cuckoo_insert(ix, cur))
 			return DIR_FILL_RETRY;
@@ -382,15 +362,25 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 	const u32 nent = set->nent;
 	const u32 entries = nent != 0u ? nent : 1u;
 	const size_t keys = (size_t)entries * sizeof(struct dir_key);
-	const size_t masks = (size_t)entries * sizeof(struct dir_mask_val);
+	const size_t masks_bytes =
+		(size_t)entries * sizeof(struct dir_mask_val);
+#ifdef __KERNEL__
+	struct dir_key *tmp_keys = kvzalloc(keys, GFP_KERNEL);
+	struct dir_mask_val *tmp_masks = kvzalloc(masks_bytes, GFP_KERNEL);
+#else
 	const size_t hashes = (size_t)entries * sizeof(u32);
-	struct dir_group_plan plan;
+#endif
 	u32 bits;
 
-	if (!dir_group_plan_build(set, &plan))
+#ifdef __KERNEL__
+	if (tmp_keys == NULL || tmp_masks == NULL) {
+		kvfree(tmp_keys);
+		kvfree(tmp_masks);
 		return NULL;
+	}
+#endif
 
-	for (bits = dir_index_bits(plan.ngpairs); bits <= DIR_SLOT_BITS_MAX;
+	for (bits = dir_index_bits(set->ngpairs); bits <= DIR_SLOT_BITS_MAX;
 	     bits++) {
 		const u32 slots = 1u << bits;
 		struct dir_index *ix;
@@ -400,29 +390,33 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 
 		total = sizeof(*ix) + 32u;
 		total += (size_t)slots * sizeof(struct dir_slot) + 8u;
-		total += DIR_GROUPS_BYTES + 8u;
+#ifndef __KERNEL__
 		total += keys + 8u;
-		total += masks + 8u;
+		total += masks_bytes + 8u;
 		total += hashes + 8u;
 		total += hashes + 8u;
+#endif
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL) {
-			dir_group_plan_free(&plan);
+#ifdef __KERNEL__
+			kvfree(tmp_keys);
+			kvfree(tmp_masks);
+#endif
 			return NULL;
 		}
 		p = (u8 *)(((unsigned long)((u8 *)ix + sizeof(*ix)) + 31ul) &
 			   ~31ul);
 		ix->slot = (struct dir_slot *)p;
+#ifndef __KERNEL__
 		p = DIR_ALIGN(p + (size_t)slots * sizeof(struct dir_slot));
-		ix->group = (u16 *)p;
-		p = DIR_ALIGN(p + DIR_GROUPS_BYTES);
 		ix->name_key = (struct dir_key *)p;
 		p = DIR_ALIGN(p + keys);
 		ix->mask = (struct dir_mask_val *)p;
-		p = DIR_ALIGN(p + masks);
+		p = DIR_ALIGN(p + masks_bytes);
 		ix->mask_len = (u32 *)p;
 		p = DIR_ALIGN(p + hashes);
 		ix->name_hash = (u32 *)p;
+#endif
 		ix->key0 = set->key0;
 		ix->key1 = set->key1;
 		ix->nent = nent;
@@ -434,14 +428,26 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 
 			ix->ph_a1 = dir_ph_a1[seed];
 			ix->ph_a2 = dir_ph_a2[seed];
-			rc = dir_index_fill(ix, set, &plan, parent);
+#ifdef __KERNEL__
+			rc = dir_index_fill(ix, set, tmp_keys, tmp_masks,
+					    parent);
+#else
+			rc = dir_index_fill(ix, set, ix->name_key, ix->mask,
+					    parent);
+#endif
 			if (rc == DIR_FILL_OK) {
-				dir_group_plan_free(&plan);
+#ifdef __KERNEL__
+				kvfree(tmp_keys);
+				kvfree(tmp_masks);
+#endif
 				return ix;
 			}
 			if (rc == DIR_FILL_FATAL) {
 				kvfree(ix);
-				dir_group_plan_free(&plan);
+#ifdef __KERNEL__
+				kvfree(tmp_keys);
+				kvfree(tmp_masks);
+#endif
 				return NULL;
 			}
 			memset(ix->slot, 0,
@@ -449,7 +455,10 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		}
 		kvfree(ix);
 	}
-	dir_group_plan_free(&plan);
+#ifdef __KERNEL__
+	kvfree(tmp_keys);
+	kvfree(tmp_masks);
+#endif
 	return NULL;
 }
 

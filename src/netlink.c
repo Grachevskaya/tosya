@@ -121,34 +121,42 @@ static int kaux_batch_apks(const struct kaux_batch *b, const u32 *p, u32 words)
 	    at = 1; // one word of header (count); no generation on the wire
 	u32 failed = 0;
 
+	tosya_apk_stream_lock();
 	for (i = 0; i < b->count; i++) {
 		const struct kaux_apk_rec *r;
 		const char *path;
 		u64 ino;
 
-		if (at + KAUX_APK_REC_WORDS > words)
+		if (at + KAUX_APK_REC_WORDS > words) {
+			tosya_apk_stream_unlock();
 			return -EINVAL;
+		}
 		r = (const struct kaux_apk_rec *)(p + at);
 		/*
 		 * A drop carries no path: the file is gone, and the module's ledger only has
 		 * (dev, ino) left for it. ADD carries a diagnostic path; identity is authoritative.
 		 */
 		if (r->op > KAUX_OP_MAX ||
-		    (r->op == KAUX_OP_ADD && r->path_bytes == 0))
+		    (r->op == KAUX_OP_ADD && r->path_bytes == 0)) {
+			tosya_apk_stream_unlock();
 			return -EINVAL;
-		if (r->path_bytes > (words - at - KAUX_APK_REC_WORDS) * 4u)
+		}
+		if (r->path_bytes > (words - at - KAUX_APK_REC_WORDS) * 4u) {
+			tosya_apk_stream_unlock();
 			return -EINVAL;
+		}
 		path = (const char *)(p + at + KAUX_APK_REC_WORDS);
 		ino = r->ino_high;
 		ino = (ino << 32) | r->ino_low;
 
-		if (tosya_apk_stream(r->op, r->uid, r->dev, ino, path,
-				     r->path_bytes))
+		if (tosya_apk_stream_locked(r->op, r->uid, r->dev, ino, path,
+					    r->path_bytes))
 			failed++;
 
 		// The path pads the record out to a four byte boundary.
 		at += KAUX_APK_REC_WORDS + (r->path_bytes + 3u) / 4u;
 	}
+	tosya_apk_stream_unlock();
 
 	if (failed) {
 		g_failed += failed;
@@ -197,15 +205,15 @@ static int kaux_batch_names(const struct kaux_batch *b, const u32 *p, u32 words)
 static int kaux_batch_policy(const struct kaux_batch *b, const u32 *p,
 			     u32 words)
 {
-	u32 need, i;
+	u32 need;
 	int rc = 0;
 
 	if (b->count > (words - 1) / KAUX_POLICY_REC_WORDS)
 		return -EINVAL;
 
 	mutex_lock(&g_stream_lock);
-	/* Each policy record stores two words (caller, target) in g_policy. */
-	need = g_policy_words + b->count * 2u;
+	/* Each policy record is two words (caller, target), matching g_policy layout. */
+	need = g_policy_words + b->count * KAUX_POLICY_REC_WORDS;
 	if (need > KAUX_POLICY_BYTES / 4u) {
 		rc = -E2BIG;
 		goto out;
@@ -231,17 +239,12 @@ static int kaux_batch_policy(const struct kaux_batch *b, const u32 *p,
 		g_policy_cap = cap;
 	}
 
-	for (i = 0; i < b->count; i++) {
-		const struct kaux_policy_rec *r =
-			(const struct kaux_policy_rec
-				 *)(p + 1 + i * KAUX_POLICY_REC_WORDS);
+	if (b->count) {
+		u32 add_words = b->count * KAUX_POLICY_REC_WORDS;
 
-		if (r->op != KAUX_OP_ADD) {
-			rc = -EINVAL;
-			goto out;
-		}
-		g_policy[g_policy_words++] = r->caller;
-		g_policy[g_policy_words++] = r->target;
+		memcpy(g_policy + g_policy_words, p + 1,
+		       add_words * sizeof(*g_policy));
+		g_policy_words += add_words;
 	}
 
 out:
