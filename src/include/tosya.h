@@ -237,24 +237,33 @@ static __always_inline u64 tosya_select(u64 when_true, u64 when_false,
 }
 
 /*
- * Ruled-caller UID hiding check; caller has already verified tag != 0,
- * target >= POLICY_APP_ID_MIN, app < POLICY_APP_ID_SPAN, and g_uid_callers[app].
+ * Ruled-caller UID hiding check; caller has already verified either tag != 0
+ * with active g_uid_callers[app] or pending isolated child (app ==
+ * TOSYA_APP_SPAN for caller-0 wildcard rules), and target >= POLICY_APP_ID_MIN.
  */
 static __always_inline u32 policy_query_ruled(u32 target, u32 app)
 {
 	const struct policy_hot *hot;
 	u32 cid, res;
 
-	if (likely(target < 100000u)) {
-		if (target == app + POLICY_APP_ID_MIN)
+	if (likely(app < POLICY_APP_ID_SPAN)) {
+		if (likely(target < 100000u)) {
+			if (target == app + POLICY_APP_ID_MIN)
+				return 0;
+		} else if (target % 100000u == app + POLICY_APP_ID_MIN) {
 			return 0;
-	} else if (target % 100000u == app + POLICY_APP_ID_MIN) {
-		return 0;
+		}
 	}
 	rcu_read_lock();
 	// struct policy_hot is the first member of the snapshot, so this is the same object.
 	hot = (const struct policy_hot *)rcu_dereference(g_pol);
-	if (likely(hot->ngroups == 1u && !hot->wild)) {
+	if (unlikely(app >= POLICY_APP_ID_SPAN)) {
+		if (!hot->wild) {
+			rcu_read_unlock();
+			return 0;
+		}
+		cid = POLICY_ID_NONE;
+	} else if (likely(hot->ngroups == 1u && !hot->wild)) {
 		if (unlikely(!tosya_caller_active(hot->caller_bm, app))) {
 			rcu_read_unlock();
 			return 0;
@@ -300,6 +309,11 @@ static __always_inline u32 policy_query(uid_t target)
 	const u32 app = tag_app - 1u;
 
 	if (unlikely(tag_app == 0)) {
+		if (tosya_tag_pending()) {
+			if (unlikely((u32)target < POLICY_APP_ID_MIN))
+				return 0;
+			return policy_query_ruled((u32)target, TOSYA_APP_SPAN);
+		}
 		policy_tagless_note();
 		return 0;
 	}
