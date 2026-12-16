@@ -12,7 +12,7 @@ note() {
 system_path=$(command -p getconf PATH)
 export PATH="$system_path:$PATH"
 
-mapfile -d '' -t tracked < <(git ls-files -z)
+mapfile -d '' -t tracked < <(git -c safe.directory="$PWD" ls-files -z)
 wait "$!" # mapfile alone does not report a failed git invocation.
 cxx=() text=() sh=()
 for f in "${tracked[@]}"; do
