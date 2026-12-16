@@ -32,15 +32,21 @@
 
 /*
  * tosya_commit_creds_asm(struct cred *new)
- * Already-tagged tasks skip directly to commit_creds().
+ * Non-root already-tagged tasks skip directly to commit_creds(); untagged tasks
+ * and root tasks (fsuid == 0) enter tosya_commit_creds_slow().
  */
 	.balign 16
 SYM_FUNC_START(tosya_commit_creds_asm)
 	bti	c
 	mrs	x9, sp_el0
-	ldr	x9, [x9]
-	ubfx	x9, x9, #40, #14
-	cbnz	x9, .Lcc_orig
+	ldr	x10, [x9]
+	ubfx	x10, x10, #40, #14
+	cbz	x10, .Lcc_slow
+	ldr	x11, [x9, #OFF_TASK_CRED]
+	cbz	x11, .Lcc_orig
+	ldr	w11, [x11, #OFF_CRED_FSUID]
+	cbnz	w11, .Lcc_orig
+.Lcc_slow:
 	b	tosya_commit_creds_slow
 .Lcc_orig:
 	adrp	x16, tosya_fast

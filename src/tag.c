@@ -39,16 +39,19 @@ static void tosya_ti_flags_rmw(struct task_struct *t, unsigned long clear,
 	} while (cmpxchg(p, old, new) != old);
 }
 
-static bool tosya_ti_mark_pending_one(struct task_struct *t)
+static bool tosya_ti_mark_pending_one(struct task_struct *t, bool overwrite)
 {
 	unsigned long *p = (unsigned long *)&task_thread_info(t)->flags;
-	unsigned long old;
+	unsigned long old, next;
 
 	do {
 		old = READ_ONCE(*p);
-		if (old & (TOSYA_TAG_MASK << TOSYA_TAG_SHIFT))
+		if (!overwrite && (old & (TOSYA_TAG_MASK << TOSYA_TAG_SHIFT)))
 			return false;
-	} while (cmpxchg(p, old, old | TOSYA_TAG_PENDING) != old);
+		next = (old & ~TOSYA_TAG_CLEAR) | TOSYA_TAG_PENDING;
+		if (next == old)
+			return true;
+	} while (cmpxchg(p, old, next) != old);
 	return true;
 }
 
@@ -57,14 +60,14 @@ static bool tosya_ti_mark_pending_one(struct task_struct *t)
  * happened to see the uid change. Marking only that thread left native services (whose
  * preload_lib runs on another thread) pending forever -- they were never named.
  */
-static bool tosya_ti_mark_pending(struct task_struct *t)
+static bool tosya_ti_mark_pending(struct task_struct *t, bool overwrite)
 {
 	struct task_struct *thread;
-	bool marked = false;
+	bool marked = tosya_ti_mark_pending_one(t, overwrite);
 
 	rcu_read_lock();
 	for_each_thread(t, thread) {
-		if (tosya_ti_mark_pending_one(thread))
+		if (thread != t && tosya_ti_mark_pending_one(thread, overwrite))
 			marked = true;
 	}
 	rcu_read_unlock();
@@ -121,7 +124,8 @@ void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid)
 		 * marked here so the first file it opens can name it; until one does it answers as a
 		 * process with no rules of its own.
 		 */
-		if (tosya_ti_mark_pending(current))
+		if ((old_uid % 100000u) < TOSYA_APP_MIN &&
+		    tosya_ti_mark_pending(current, old_uid == 0u))
 			pr_info("tosya: iso birth uid %u marked, awaiting the apk it opens\n",
 				new_uid);
 		return;
@@ -140,10 +144,12 @@ void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid)
 
 void tosya_tag_adopt(u32 old_uid, u32 new_uid)
 {
+	struct task_struct *t;
 	u32 app;
 
-	// One shot, one transition: init/zygote giving an app uid to a fresh process.
-	if (tosya_ti_tag(current) != 0)
+	/* Non-root birth tags are immutable; root (old_uid == 0) dropping into an
+	 * app UID replaces any tag inherited from a su/manager parent process. */
+	if (tosya_ti_tag(current) != 0 && old_uid != 0u)
 		return;
 	/*
 	 * Every comparison is on the app id inside the uid, never on the whole uid: a
@@ -162,6 +168,15 @@ void tosya_tag_adopt(u32 old_uid, u32 new_uid)
 	if (app >= TOSYA_APP_SPAN)
 		return;
 	tosya_ti_flags_rmw(current, TOSYA_TAG_CLEAR, TOSYA_TAG_SET(app + 1u));
+	if (old_uid == 0u) {
+		rcu_read_lock();
+		for_each_thread(current, t) {
+			if (t != current)
+				tosya_ti_flags_rmw(t, TOSYA_TAG_CLEAR,
+						   TOSYA_TAG_SET(app + 1u));
+		}
+		rcu_read_unlock();
+	}
 }
 
 // ---- naming an isolated child from the apk it opens ----
