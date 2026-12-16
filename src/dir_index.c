@@ -11,6 +11,7 @@
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
@@ -59,6 +60,7 @@ static u32 dir_index_bits(u32 items)
 struct dir_ent_meta {
 	u64 head8;
 	u64 tail8;
+	u64 mid;
 	u32 nh;
 	u32 len;
 };
@@ -314,27 +316,29 @@ out:
 }
 
 /*
- * Precompute per-entry VFS hash, edge words, and parent-salted mask hash once
- * before trying bucket seeds.
+ * Precompute per-entry VFS hash, edge words, fixed-trip mid fold, and
+ * parent-salted mask hash once before trying bucket seeds.
  */
 static bool dir_index_prep_ents(const struct dir_names *set,
 				struct dir_ent_meta *meta,
 				struct dir_mask_val *masks,
 				const struct dentry *parent)
 {
+	const u64 mid_seed = set->key0 ^ set->key1;
 	u32 i;
 
 	for (i = 0; i < set->nent; i++) {
 		const struct dir_ent *e = &set->ent[i];
 		const u8 *name = set->arena + e->name_off;
-		const u8 *mask;
+		const u8 *mask = e->mask_ptr;
 		const u32 nh = dir_vfs_hash(parent, name, e->len);
 
-		if (dir_mask_pool_get(set, (u32)e->hash, e->len, &mask) != 0)
+		if (mask == NULL)
 			return false;
 		meta[i].head8 = dir_head8(name, e->len);
 		meta[i].tail8 = e->len > 8u ? dir_tail8(name, e->len) :
 					      meta[i].head8;
+		meta[i].mid = dir_mid_fold(name, e->len, mid_seed);
 		meta[i].nh = nh;
 		meta[i].len = e->len;
 		masks[i].hash = dir_vfs_hash(parent, mask, e->len);
@@ -363,7 +367,8 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 		const u32 ent = DIR_PAIR_ENT(pair) - 1u;
 		const struct dir_ent_meta *m = &meta[ent];
 		const u64 fp = dir_fp_make(ix->key0, ix->key1, ix->ph_a, grp,
-					   m->nh, m->len, m->head8, m->tail8);
+					   m->nh, m->len, m->head8, m->tail8,
+					   m->mid);
 
 		if (!dir_bucket_insert(ix, fp, masks[ent].ptr, masks[ent].hash,
 				       ent))
@@ -447,6 +452,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 #endif
 		ix->key0 = set->key0;
 		ix->key1 = set->key1;
+		ix->salt = (unsigned long)parent;
 		ix->nent = nent;
 		ix->bits = bits;
 		ix->shift = 64u - bits;
@@ -471,29 +477,5 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 	kvfree(meta);
 	kvfree(tmp_masks);
 	return NULL;
-}
-
-/* Publish a new index for every registered parent; called with g_dir_sem held for writing. */
-void dir_guards_index(struct dir_names *set)
-{
-	u32 i;
-
-	for (i = 0; i < g_dir_guards; i++) {
-		struct dir_guard *g = &g_dir_pool[i];
-		struct dir_index *ix, *old;
-
-		if (g->inode == NULL)
-			continue;
-		ix = set != NULL ? dir_index_build(set, g->dentry) : NULL;
-		if (set != NULL && ix == NULL)
-			pr_warn_once(
-				"tosya: inode %llu has no name index; it hides nothing\n",
-				(unsigned long long)g->ino);
-		old = rcu_dereference_protected(g->idx,
-						lockdep_is_held(&g_dir_sem));
-		rcu_assign_pointer(g->idx, ix);
-		if (old != NULL)
-			dir_index_free(old);
-	}
 }
 /* TOSYA_DIR_END */

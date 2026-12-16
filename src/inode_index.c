@@ -125,7 +125,7 @@ static bool index_insert(struct tosya_index *ix, u32 dev, u64 ino,
 	return false;
 }
 
-void tosya_index_rebuild_locked(void)
+bool tosya_index_rebuild_locked(void)
 {
 	struct tosya_index *old, *ni;
 	u32 bits, i, live = 0;
@@ -133,7 +133,7 @@ void tosya_index_rebuild_locked(void)
 	old = rcu_dereference_protected(g_index,
 					lockdep_is_held(&g_shadow_lock));
 	for (i = 0; i < g_shadow_n; i++)
-		if (!g_shadow[i]->parked)
+		if (!READ_ONCE(g_shadow[i]->parked))
 			live++;
 	bits = TOSYA_INDEX_MIN_BITS;
 	while (bits < TOSYA_INDEX_MAX_BITS && (1u << (bits - 1u)) < live * 2u)
@@ -143,9 +143,9 @@ void tosya_index_rebuild_locked(void)
 
 		ni = index_new(bits);
 		if (ni == NULL)
-			return;
+			return old == NULL;
 		for (i = 0; i < g_shadow_n && placed; i++) {
-			if (g_shadow[i]->parked)
+			if (READ_ONCE(g_shadow[i]->parked))
 				continue;
 			placed = index_insert(ni, g_shadow[i]->dev,
 					      g_shadow[i]->ino, g_shadow[i]);
@@ -158,11 +158,12 @@ void tosya_index_rebuild_locked(void)
 	if (ni == NULL) {
 		pr_warn_once(
 			"tosya: the apk index has no room for every record\n");
-		return;
+		return old == NULL;
 	}
 	rcu_assign_pointer(g_index, ni);
 	if (old != NULL)
 		kvfree_rcu(old, rcu);
+	return true;
 }
 
 struct tosya_shadow *tosya_index_get(u32 dev, u64 ino)

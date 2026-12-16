@@ -118,16 +118,44 @@ struct qstr;
 void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
 struct dir_guard;
 struct dentry;
+struct inode;
+struct file;
+struct wait_queue_head;
+#ifndef __KERNEL__
 /* Look up (parent, last) in the per-parent perfect table; sets mask_bytes/mask_hash on hit. */
 bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 			 const u8 **mask_bytes, u32 *mask_hash);
-/* Direct lookup_fast() entry for already-confirmed protected parent guards. */
-void tosya_dir_walk_qstr(struct dir_guard *g, u32 app, struct qstr *last);
+#endif
+bool tosya_dir_rename_forbidden(struct dentry *old_dentry,
+				struct dentry *new_dentry);
+struct dentry *
+tosya_dir_lookup_fast(void *nd, void *a1, void *a2, struct dir_guard *g,
+		      u32 app, u32 dentry_off, u32 last_off, u32 flags_off,
+		      struct dentry *(*orig_fn)(void *, void *, void *));
+struct dentry *tosya_dir_d_lookup_rcu(
+	const struct dentry *parent, const struct qstr *name,
+	unsigned int *seqp, struct dir_guard *g, u32 app,
+	struct dentry *(*orig_fn)(const struct dentry *, const struct qstr *,
+				  unsigned int *));
+struct dentry *tosya_dir_d_lookup(
+	const struct dentry *parent, const struct qstr *name,
+	struct dir_guard *g, u32 app,
+	struct dentry *(*orig_fn)(const struct dentry *, const struct qstr *));
+struct dentry *tosya_dir_d_alloc_parallel(
+	struct dentry *parent, const struct qstr *name,
+	struct wait_queue_head *wq, struct dir_guard *g, u32 app,
+	struct dentry *(*orig_fn)(struct dentry *, const struct qstr *,
+				  struct wait_queue_head *));
+void tosya_dir_evict_inode(struct inode *inode);
+void tosya_dir_rebind_inode(struct inode *inode);
+void tosya_dir_resolve_syms(void);
+void tosya_dir_set_evict_ready(bool ready);
+bool tosya_lookup_fast_partial(void);
+extern u32 g_dir_dormant_n;
 u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
+void tosya_dir_guard_counts(u32 *live, u32 *dormant);
 
-struct inode;
-struct file;
 u32 tosya_encode_dev(dev_t s_dev);
 
 #define TOSYA_SHADOW_DEV_MAX 4u
@@ -353,8 +381,10 @@ void policy_free(void);
 
 #ifdef __KERNEL__
 struct tosya_fast {
-	unsigned long orig[5];
+	unsigned long orig[6];
 	unsigned long dir_pool_bytes;
+	u32 nd_dentry_off;
+	u32 dir_has_wild;
 } __aligned(64);
 extern struct tosya_fast tosya_fast;
 #endif

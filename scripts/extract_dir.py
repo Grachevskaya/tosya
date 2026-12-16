@@ -15,12 +15,17 @@ PARTS = ("src/dir_internal.h", "src/dir_mask.c", "src/dir_index.c",
 NEEDED = ("dir_guard_add_inode", "dir_guard_remove_all", "dir_names_apply",
           "dir_stage_add", "dir_mask_make", "dir_vfs_hash(",
           "dir_index_build(", "dir_index_hidden(", "dir_index_lookup(",
-          "dir_bucket_pos(", "dir_fp_make(", "dir_guards_index(",
-          "tosya_dir_walk_last(", "tosya_dir_walk_qstr(", "dir_edge8(",
-          "full_name_hash(", "g_dir_pool", "dir_index_caller(")
+          "dir_bucket_pos(", "dir_fp_make(",
+          "tosya_dir_walk_last(", "dir_edge8(",
+          "full_name_hash(", "g_dir_pool", "dir_index_caller(",
+          "dir_name_is_mask_syntax(", "dir_mid_fold(",
+          "tosya_dir_evict_inode(", "tosya_dir_rebind_inode(",
+          "dir_rebuild_pending(", "DIR_GUARD_RETIRING",
+          "tosya_dir_rename_forbidden(", "dir_guard_counts(")
 GONE = ("dir_hidden_probe(const struct dir_names", "dir_mask_find(",
         "dir_bytes_eq(", "g_dir_empty_names", "struct dir_pair",
-        "DIR_PAIR_PROBES", "ix->pair[pos]", "TOSYA_DIR_TEST", "g_dir_test_")
+        "DIR_PAIR_PROBES", "ix->pair[pos]", "TOSYA_DIR_TEST", "g_dir_test_",
+        "dir_mask_hash(")
 
 
 def extract_block(path: pathlib.Path) -> str:

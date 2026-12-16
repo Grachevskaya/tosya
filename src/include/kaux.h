@@ -133,7 +133,7 @@ struct kaux_status {
 // the protocol's marker; "kaux" as bytes, kept as it is
 #define KAUX_STATUS_MAGIC 0x7875616bu
 
-/* The five hooks' installation report: one bit each, set as that hook's callsites install. */
+/* Callsite hook installation and runtime subsystem flags reported via status. */
 #define KAUX_F_FIND_USER 0x1u
 #define KAUX_F_COMMIT_CREDS 0x2u
 #define KAUX_F_LOOKUP_FAST 0x4u
@@ -143,6 +143,7 @@ struct kaux_status {
 #define KAUX_F_APKS 0x20u
 // the directory guard is protecting at least one parent
 #define KAUX_F_HIDDEN 0x40u
+#define KAUX_F_D_LOOKUP 0x80u
 
 KAUX_STATIC_ASSERT(sizeof(struct kaux_begin) == 4,
 		   "kaux_begin is the wire image");

@@ -5,13 +5,13 @@
  *
  * The directory guard is split across four units:
  *   dir_mask.c   name hashing, synthetic mask generation, and mask pool
- *   dir_index.c  per-parent two-level perfect hash index
- *   dir_guard.c  VFS i_op guards, tosya_lookup(), fast-walk masking, staging
+ *   dir_index.c  per-parent single-cacheline 3-way perfect hash index
+ *   dir_guard.c  VFS i_op guards, RCU stack-buffered walk masking, staging
  *   dir_hook.c   path registration, /data/user* scanning, and public API
  *
- * The lookup_fast() callsite BL hook asks tosya_dir_walk_last() before the
- * dcache is consulted; hidden names are masked to synthetic bytes and hashes
- * so hidden and absent names follow the same path.
+ * The lookup_fast(), d_lookup(), and d_alloc_parallel() callsite BL hooks mask
+ * hidden names to synthetic bytes and hashes before dcache consultation so
+ * hidden and absent names follow the same path.
  */
 #include <linux/bitops.h>
 #include <linux/dcache.h>
@@ -235,23 +235,6 @@ void tosya_dir_uid_pairs(const u32 *pairs, u32 words)
 	g_uid_pairs_n = copy != NULL ? words : 0u;
 }
 
-/* Pre-allocate mask pool entries before taking g_dir_sem to avoid reclaim deadlock. */
-static void dir_mask_pool_prepare(void)
-{
-	u32 key[4];
-	u32 i;
-
-	if (g_dir_stage_n == 0u)
-		return;
-	tosya_token_get(key);
-	for (i = 0; i < g_dir_stage_n; i++) {
-		const struct dir_stage *st = &g_dir_stage[i];
-		const u8 *made;
-
-		(void)dir_mask_pool_get_words(key, st->hash, st->len, &made);
-	}
-}
-
 int tosya_dir_names_apply(void)
 {
 	int rc;
@@ -261,7 +244,6 @@ int tosya_dir_names_apply(void)
 	g_dir_stage_stream_n = g_dir_stage_n;
 	g_dir_stage_stream_names_n = g_dir_stage_names_n;
 	dir_stage_uid_names();
-	dir_mask_pool_prepare();
 	rc = dir_names_apply();
 	g_dir_stage_published = rc == 0;
 	return rc;
@@ -278,7 +260,6 @@ int tosya_dir_names_reapply(void)
 	g_dir_stage_names_n = g_dir_stage_stream_names_n;
 	tosya_dir_refresh();
 	dir_stage_uid_names();
-	dir_mask_pool_prepare();
 	rc = dir_names_apply();
 	g_dir_stage_published = rc == 0;
 	if (rc == 0 && TOSYA_DEBUG_ON())
@@ -295,6 +276,11 @@ u32 tosya_dir_name_count(void)
 u32 tosya_dir_guard_count(void)
 {
 	return dir_guard_count();
+}
+
+void tosya_dir_guard_counts(u32 *live, u32 *dormant)
+{
+	dir_guard_counts(live, dormant);
 }
 
 int tosya_dir_init(void)

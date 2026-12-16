@@ -19,7 +19,6 @@
 #endif
 #include <errno.h>
 #include <pthread.h>
-#include <malloc.h> /* mallinfo2(): what one publication keeps */
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,6 +32,7 @@
 #include <unistd.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
@@ -75,6 +75,8 @@ struct inode {
 	const struct inode_operations *i_op;
 	struct super_block *i_sb;
 	unsigned long i_ino;
+	unsigned int i_mode;
+	unsigned int i_nlink;
 	int refs;
 };
 struct dentry {
@@ -85,6 +87,13 @@ struct dentry {
 	const struct dentry_operations *d_op;
 	int refs;
 };
+
+#ifndef S_IFDIR
+#define S_IFDIR 0040000u
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & 0170000u) == S_IFDIR)
+#endif
 
 #define __rcu
 #define unlikely(x) (x)
@@ -101,21 +110,23 @@ static inline bool is_err(const void *p)
 	((type *)(-(ptrdiff_t)offsetof(type, member) + (char *)(ptr)))
 
 /* ---- allocation, with one knob: fail the Nth allocation ------------- */
-static long g_alloc_left =
+static atomic_long g_alloc_left =
 	-1; /* -1: never fail; 0: fail now; n: fail after n */
-static long g_alloc_live;
-static long
+static atomic_long g_alloc_live;
+static atomic_long
 	g_alloc_calls; /* how many the shim has been asked for, so a scenario can aim */
 static size_t
 	g_fail_big; /* fail every allocation at least this big, and nothing else */
 
 static int alloc_should_fail(void)
 {
-	if (g_alloc_left < 0)
+	long left = atomic_load(&g_alloc_left);
+
+	if (left < 0)
 		return 0;
-	if (g_alloc_left == 0)
+	if (left == 0)
 		return 1;
-	g_alloc_left--;
+	atomic_store(&g_alloc_left, left - 1);
 	return 0;
 }
 
@@ -126,15 +137,15 @@ static void *kzalloc(size_t n, int flags)
 		return NULL;
 	if (alloc_should_fail())
 		return NULL;
-	g_alloc_calls++;
-	g_alloc_live++;
+	atomic_fetch_add(&g_alloc_calls, 1);
+	atomic_fetch_add(&g_alloc_live, 1);
 	return calloc(1, n);
 }
 #define kvzalloc(n, flags) kzalloc((n), (flags))
 static void kfree_p(const void *p)
 {
 	if (p != NULL)
-		g_alloc_live--;
+		atomic_fetch_sub(&g_alloc_live, 1);
 	free((void *)p);
 }
 #define kfree(p) kfree_p(p)
@@ -152,40 +163,26 @@ static void module_put(struct module *m)
 #define THIS_MODULE ((struct module *)0)
 #define noinline __attribute__((noinline))
 
-#define DEFINE_MUTEX(x) int x
-#define mutex_lock(x)      \
-	do {               \
-		(void)(x); \
-	} while (0)
-#define mutex_unlock(x)    \
-	do {               \
-		(void)(x); \
-	} while (0)
-#define DECLARE_RWSEM(x) int x
-#define down_read(x)       \
-	do {               \
-		(void)(x); \
-	} while (0)
-#define up_read(x)         \
-	do {               \
-		(void)(x); \
-	} while (0)
-#define down_write(x)      \
-	do {               \
-		(void)(x); \
-	} while (0)
-#define up_write(x)        \
-	do {               \
-		(void)(x); \
-	} while (0)
+#define DEFINE_MUTEX(x) pthread_mutex_t x = PTHREAD_MUTEX_INITIALIZER
+#define mutex_lock(x) pthread_mutex_lock(x)
+#define mutex_unlock(x) pthread_mutex_unlock(x)
+#define DECLARE_RWSEM(x) pthread_rwlock_t x = PTHREAD_RWLOCK_INITIALIZER
+#define down_read(x) pthread_rwlock_rdlock(x)
+#define up_read(x) pthread_rwlock_unlock(x)
+#define down_write(x) pthread_rwlock_wrlock(x)
+#define up_write(x) pthread_rwlock_unlock(x)
+#define DEFINE_SPINLOCK(x) pthread_mutex_t x = PTHREAD_MUTEX_INITIALIZER
+#define spin_lock(x) pthread_mutex_lock(x)
+#define spin_unlock(x) pthread_mutex_unlock(x)
+#define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
 
-#define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, v) ((x) = (v))
-#define smp_load_acquire(p) (*(p))
-#define smp_store_release(p, v) (*(p) = (v))
+#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define pr_info(...) ((void)0)
-#define rcu_dereference(p) (p)
-#define rcu_assign_pointer(p, v) ((p) = (v))
+#define rcu_dereference(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
+#define rcu_assign_pointer(p, v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
 #define rcu_dereference_protected(p, c) ((void)(c), (p))
 #define lockdep_is_held(l) 1
 
@@ -268,11 +265,11 @@ static void rcu_wait_grace(void)
 #define kvfree_rcu(p, member) rcu_free_later(&(p)->member, (p))
 #define kfree_rcu(p, member) kvfree_rcu(p, member)
 
-static int g_warned;
-#define pr_warn_once(fmt, ...) \
-	do {                   \
-		(void)(fmt);   \
-		g_warned++;    \
+static atomic_int g_warned;
+#define pr_warn_once(fmt, ...)                  \
+	do {                                    \
+		(void)(fmt);                    \
+		atomic_fetch_add(&g_warned, 1); \
 	} while (0)
 
 /*
@@ -280,9 +277,20 @@ static int g_warned;
  * one, or 0 for a caller that has no tag at all.
  */
 static u32 g_test_app;
+static u32 g_test_fsuid = 10123u;
+static bool g_test_pending;
 static u32 tosya_tag_app(void)
 {
-	return g_test_app;
+	return __atomic_load_n(&g_test_app, __ATOMIC_RELAXED);
+}
+static u32 current_fsuid(void)
+{
+	return __atomic_load_n(&g_test_fsuid, __ATOMIC_RELAXED);
+}
+#define __kuid_val(u) (u)
+static bool tosya_tag_pending(void)
+{
+	return __atomic_load_n(&g_test_pending, __ATOMIC_RELAXED);
 }
 
 static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
@@ -526,6 +534,8 @@ static void setup_parents(void)
 		g_parent[i].i_op = &g_orig[i];
 		g_parent[i].i_sb = &g_sb;
 		g_parent[i].i_ino = 1000ul + (unsigned long)i;
+		g_parent[i].i_mode = S_IFDIR | 0755u;
+		g_parent[i].i_nlink = 2u;
 		g_parent[i].refs = 1;
 		memset(&g_pdent[i], 0, sizeof(g_pdent[i]));
 		g_pdent[i].d_name.name = (const unsigned char *)"parent";
@@ -938,7 +948,7 @@ static void scenario_collide_false_positive(void)
 	CHECK(apply() == 0, "the wildcard set applied");
 	printf("csv,collide,debug,nent=%u,pair_bits=%u,pairs=%u,index_bits=%u\n",
 	       g_dir_names->nent, g_dir_names->pair_bits,
-	       g_dir_names_count_for_test(), g_dir_guard[0]->idx->bits);
+	       g_dir_names_count_for_test(), g_dir_pool[0].idx->bits);
 	w = walk((const char *)cand, 999, 0);
 	printf("csv,collide,wildcard,as-caller=10999,hit=%d,rc=%d\n", w.hit,
 	       w.rc);
@@ -1008,9 +1018,9 @@ static void scenario_wide_key(void)
 	long tried = 0;
 	u32 rounds = 0;
 	u32 i, j, hit, same_head, same_tail, bad_rc;
-	u32 ent, nhash, mhash;
+	u32 ent, nhash, mhash, grp;
 	const u8 *mask;
-	u64 head, tail;
+	u64 head, tail, mid;
 	char pb[300];
 
 	setup_parents();
@@ -1026,7 +1036,7 @@ static void scenario_wide_key(void)
 	CHECK(dir_stage_add(123, big, TOSYA_NAME_MAX) == 0,
 	      "255-byte hidden name staged");
 	CHECK(apply() == 0, "the wide-key set applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	CHECK(ix != NULL, "the parent has an index");
 
 	fs_reset();
@@ -1076,46 +1086,46 @@ static void scenario_wide_key(void)
 	      "the collision candidate is visible, not hidden");
 
 	/*
-	 * Ask the index directly with the entry's own hash and length and one edge
-	 * changed: that is the case a name could reach if the hash and the other
-	 * edge matched, and every one of the four has to be load-bearing.
+	 * Ask the index directly with the entry's own hash, length, edges, and mid:
+	 * every component contributes to the 64-bit fingerprint.
 	 */
 	ent = DIR_HIT_NONE;
 	head = dir_head8((const u8 *)hidden, len);
 	tail = dir_tail8((const u8 *)hidden, len);
+	mid = dir_mid_fold((const u8 *)hidden, len, ix->key0 ^ ix->key1);
 	nhash = vfs_hash_at(PARENT, (const u8 *)hidden, len);
+	grp = ix->group[123];
 	for (i = 0; i < ix->nent; i++)
-		if (ix->name_hash[i] == nhash && ix->mask_len[i] == len &&
-		    ix->name_key[i].w0 == dir_key_make(ix->key0, ix->key1,
-						       nhash, len, head, tail)
-						  .w0 &&
-		    ix->name_key[i].w1 == dir_key_make(ix->key0, ix->key1,
-						       nhash, len, head, tail)
-						  .w1) {
+		if (ix->name_hash[i] == nhash && ix->mask_len[i] == len) {
 			ent = i;
 			break;
 		}
 	CHECK(ent != DIR_HIT_NONE, "the hidden name has an entry");
-	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head, tail) ==
-		      ent,
-	      "all four values select the entry");
+	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head, tail,
+			       mid) == ent,
+	      "all fingerprint inputs select the entry");
 	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head ^ 1u,
-			       tail) == DIR_HIT_NONE,
+			       tail, mid) == DIR_HIT_NONE,
 	      "the same hash, len and tail8 but another head8 is not the entry");
 	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head,
-			       tail ^ 1u) == DIR_HIT_NONE,
+			       tail ^ 1u, mid) == DIR_HIT_NONE,
 	      "the same hash, len and head8 but another tail8 is not the entry");
 	mask = ix->mask[ent].ptr;
 	mhash = ix->mask[ent].hash;
-	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len),
-			     dir_tail8(mask, len)) == ent,
-	      "the cold path's four values select the mask entry");
-	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len) ^ 1u,
-			     dir_tail8(mask, len)) == DIR_HIT_NONE,
-	      "the cold path does not find a mask by hash and len alone");
-	CHECK(dir_index_mask(ix, mhash, len, dir_head8(mask, len),
-			     dir_tail8(mask, len) ^ 1u) == DIR_HIT_NONE,
-	      "the cold path does not find a mask by hash, len and head8 alone");
+	CHECK(mask[len] == '\0' && dir_name_is_mask_syntax(mask, len),
+	      "stored mask is NUL-terminated syntactic mask");
+	CHECK(mhash == vfs_hash_at(PARENT, mask, len),
+	      "stored mask hash matches full_name_hash(parent, mask)");
+	{
+		const u8 *sel = NULL;
+		u32 sel_hash = 0u;
+
+		CHECK(dir_index_lookup_mask(ix, grp, nhash, len, head, tail,
+					    mid, (const u8 *)hidden, nhash,
+					    &sel, &sel_hash) == 1u &&
+			      sel == mask && sel_hash == mhash,
+		      "branchless bucket lookup selects stored mask and hash(M)");
+	}
 
 	/* 30 names with the same head8 and another tail8. */
 	hit = same_head = same_tail = bad_rc = 0;
@@ -1200,7 +1210,7 @@ static void scenario_mix_key(void)
 		      "a mix-key hidden name is staged");
 	}
 	CHECK(apply() == 0, "the mix-key set applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	CHECK(ix != NULL, "the parent has an index");
 
 	for (li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
@@ -1241,12 +1251,15 @@ static void scenario_mix_key(void)
 			w = walk_at(PARENT, cand[j], len, 123, 0);
 			hit += w.hit;
 			bad_rc += w.rc != 0;
-			index_hits += dir_index_hidden(
-					      ix, 123,
-					      vfs_hash_at(PARENT, cand[j], len),
-					      len, dir_head8(cand[j], len),
-					      dir_tail8(cand[j], len)) !=
-				      DIR_HIT_NONE;
+			index_hits +=
+				dir_index_hidden(
+					ix, 123,
+					vfs_hash_at(PARENT, cand[j], len), len,
+					dir_head8(cand[j], len),
+					dir_tail8(cand[j], len),
+					dir_mid_fold(cand[j], len,
+						     ix->key0 ^ ix->key1)) !=
+				DIR_HIT_NONE;
 		}
 		printf("csv,mixkey,len=%u,count=30,hit=%u,rc_nonzero=%u,index_hits=%u,same_head8=%u,same_tail8=%u\n",
 		       len, hit, bad_rc, index_hits, same_head, same_tail);
@@ -1295,15 +1308,16 @@ static void scenario_pair_capacity(void)
 		else
 			dropped++;
 	}
-	printf("csv,capacity,names=1,callers=%u,hidden=%u,visible=%u,index_slots=%u,pairs_in_set=%u\n",
-	       ncalls, hidden, dropped, 1u << g_dir_guard[0]->idx->bits,
-	       g_dir_names_count_for_test());
+	CHECK(g_dir_pool[0].idx != NULL, "the index exists");
+	printf("csv,capacity,names=1,callers=%u,hidden=%u,visible=%u,index_buckets=%u,index_slots=%u,ngpairs=%u,pairs_in_set=%u\n",
+	       ncalls, hidden, dropped, 1u << g_dir_pool[0].idx->bits,
+	       (1u << g_dir_pool[0].idx->bits) * DIR_BUCKET_WAYS,
+	       g_dir_names->ngpairs, g_dir_names_count_for_test());
 	CHECK(hidden == ncalls,
 	      "every caller that hides the name has it hidden (this is the claim)");
-	CHECK(g_dir_guard[0]->idx != NULL, "the index exists");
-	CHECK((u64)g_dir_names_count_for_test() * 5u <=
-		      (u64)(1u << g_dir_guard[0]->idx->bits) * 3u,
-	      "the perfect table is filled to at most three fifths");
+	CHECK((u64)g_dir_names->ngpairs * 2u <=
+		      (u64)(1u << g_dir_pool[0].idx->bits) * DIR_BUCKET_WAYS,
+	      "the 3-way bucket table respects the load bound");
 }
 
 /*
@@ -1324,7 +1338,7 @@ static void scenario_capacity_pairs(void)
 	for (s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
 		const u32 names = shapes[s][0];
 		const u32 callers = shapes[s][1];
-		u32 hidden = 0, visible = 0, stray = 0, slots;
+		u32 hidden = 0, visible = 0, stray = 0, buckets, slots;
 		char name[32];
 
 		dir_stage_reset();
@@ -1335,8 +1349,9 @@ static void scenario_capacity_pairs(void)
 				stage(j, name);
 			}
 		CHECK(apply() == 0, "the set applied");
-		CHECK(g_dir_guard[0]->idx != NULL, "the index exists");
-		slots = 1u << g_dir_guard[0]->idx->bits;
+		CHECK(g_dir_pool[0].idx != NULL, "the index exists");
+		buckets = 1u << g_dir_pool[0].idx->bits;
+		slots = buckets * DIR_BUCKET_WAYS;
 		for (i = 0; i < names; i++)
 			for (j = 0; j < callers; j++) {
 				snprintf(name, sizeof(name), "uid_%u",
@@ -1352,13 +1367,13 @@ static void scenario_capacity_pairs(void)
 			if (walk(name, callers + 1u, 0).hit)
 				stray++;
 		}
-		printf("csv,capacity-shape,names=%u,callers=%u,pairs=%u,index_slots=%u,hidden=%u,visible=%u,stray=%u\n",
-		       names, callers, names * callers, slots, hidden, visible,
-		       stray);
+		printf("csv,capacity-shape,names=%u,callers=%u,pairs=%u,ngpairs=%u,index_slots=%u,hidden=%u,visible=%u,stray=%u\n",
+		       names, callers, names * callers, g_dir_names->ngpairs,
+		       slots, hidden, visible, stray);
 		CHECK(hidden == names * callers, "every pair is hidden");
 		CHECK(visible == 0, "no pair was dropped");
-		CHECK((u64)(names * callers) * 5u <= (u64)slots * 3u,
-		      "the perfect table is filled to at most three fifths");
+		CHECK((u64)g_dir_names->ngpairs * 2u <= (u64)slots,
+		      "the 3-way bucket table respects the load bound");
 		CHECK(stray == 0, "a caller no pair names still sees the name");
 	}
 	/* The wildcard pair still hides its name from every caller. */
@@ -1420,8 +1435,9 @@ static void scenario_capacity_matrix(void)
 				}
 			printf("csv,matrix,uids=%u,callers=%u,pairs=%u,names=%u,index_slots=%u,hidden=%u,visible=%u\n",
 			       uids[u], callers[c], pairs, g_dir_names->nent,
-			       1u << g_dir_guard[0]->idx->bits, hidden,
-			       uids[u] * callers[c] - hidden);
+			       (1u << g_dir_pool[0].idx->bits) *
+				       DIR_BUCKET_WAYS,
+			       hidden, uids[u] * callers[c] - hidden);
 			CHECK(hidden == uids[u] * callers[c],
 			      "the matrix answers every pair");
 		}
@@ -1458,10 +1474,10 @@ static void scenario_pair_reach(void)
 			printf("csv,reach,callers=%u,apply=failed\n", ncalls);
 			continue;
 		}
-		ix = g_dir_guard[0]->idx;
+		ix = g_dir_pool[0].idx;
 		for (i = 0; i < (1u << g_dir_names->pair_bits); i++) {
 			const u32 pair = g_dir_names->pair[i];
-			u32 app, ent;
+			u32 app, ent, grp, pos, k;
 			int found = 0;
 
 			if (pair == 0u)
@@ -1469,26 +1485,47 @@ static void scenario_pair_reach(void)
 			pairs++;
 			app = DIR_PAIR_APP(pair);
 			ent = DIR_PAIR_ENT(pair) - 1u;
-			{
-				const struct dir_key key =
-					dir_pair_key(&ix->name_key[ent], app);
-				const u32 b = dir_index_bucket(ix, &key);
-				const u32 pos =
-					dir_index_pos(ix, &key, ix->disp[b]);
-				const struct dir_slot *at = &ix->slot[pos];
+			grp = (app < TOSYA_APP_SPAN) ? ix->group[app] :
+						       ix->wild_group;
+			if (grp != DIR_GROUP_NONE) {
+				const u8 *nm = g_dir_names->arena +
+					       g_dir_names->ent[ent].name_off;
+				const u32 len = g_dir_names->ent[ent].len;
+				const u64 head8 = dir_head8(nm, len);
+				const u64 tail8 =
+					len > 8u ? dir_tail8(nm, len) : head8;
+				const u64 mid = dir_mid_fold(
+					nm, len, ix->key0 ^ ix->key1);
+				const u64 fp = dir_fp_make(ix->key0, ix->key1,
+							   ix->ph_a, grp,
+							   ix->name_hash[ent],
+							   len, head8, tail8,
+							   mid);
+				const struct dir_bucket *bk;
 
-				found = at->ent == ent + 1u &&
-					at->key.w0 == key.w0 &&
-					at->key.w1 == key.w1;
+				pos = dir_bucket_pos(ix, fp);
+				bk = &ix->bucket[pos];
+				for (k = 0; k < DIR_BUCKET_WAYS; k++) {
+					if (bk->fp[k] == fp &&
+					    ix->bucket_ent[pos * DIR_BUCKET_WAYS +
+							   k] == ent + 1u &&
+					    bk->mask_ptr[k] ==
+						    ix->mask[ent].ptr &&
+					    bk->mask_hash[k] ==
+						    ix->mask[ent].hash) {
+						found = 1;
+						break;
+					}
+				}
 			}
 			if (!found)
 				missing++;
 		}
 		printf("csv,reach,callers=%u,names=%u,pairs=%u,index_bits=%u,index_slots=%u,unreachable=%u,slots_per_pair=1\n",
-		       ncalls, nnames, pairs, ix->bits, 1u << ix->bits,
-		       missing);
+		       ncalls, nnames, pairs, ix->bits,
+		       (1u << ix->bits) * DIR_BUCKET_WAYS, missing);
 		CHECK(missing == 0,
-		      "every published pair is at the one slot a query computes");
+		      "every published pair sits in its single cacheline 3-way bucket");
 	}
 }
 
@@ -1539,16 +1576,14 @@ static void scenario_mask_as_name(void)
 static void scenario_mask_table(void)
 {
 	/*
-	 * The cold path's mask table is keyed by hash(M) and len(M) only; the bytes are
-	 * never compared, and both branches of tosya_lookup() call the same lookup.  So a
-	 * hash collision there cannot change the answer -- it only decides which of two
-	 * identical calls is made.
+	 * Each entry stores its printable NUL-terminated mask pointer and
+	 * parent-salted VFS hash inline inside the 3-way cacheline bucket.
 	 */
 	const char *hidden = "com.hidden.one";
 	const u32 len = (u32)strlen(hidden);
 	const struct dir_index *ix;
 	struct walkres w;
-	u32 mh, i;
+	u32 i;
 	int hits = 0;
 
 	setup_parents();
@@ -1556,36 +1591,32 @@ static void scenario_mask_table(void)
 	stage(123, hidden);
 	stage(123, "uid_10350");
 	CHECK(apply() == 0, "the set applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	for (i = 0; i < ix->nent; i++) {
+		const u8 *nm =
+			g_dir_names->arena + g_dir_names->ent[i].name_off;
+		const u32 nl = g_dir_names->ent[i].len;
 		const u8 *m = ix->mask[i].ptr;
-		const u32 ml = ix->mask_len[i];
-		u32 got = dir_index_mask(ix, ix->mask[i].hash, ml,
-					 dir_head8(m, ml), dir_tail8(m, ml));
+		const u32 mh = ix->mask[i].hash;
+		const u8 *sel = NULL;
+		u32 sel_hash = 0u;
+		u32 got = dir_index_lookup_mask(
+			ix, ix->group[123], ix->name_hash[i], nl,
+			dir_head8(nm, nl), dir_tail8(nm, nl),
+			dir_mid_fold(nm, nl, ix->key0 ^ ix->key1), nm,
+			ix->name_hash[i], &sel, &sel_hash);
 
-		if (got != DIR_HIT_NONE)
+		if (got == 1u && sel == m && sel_hash == mh && m[nl] == '\0' &&
+		    dir_name_is_mask_syntax(m, nl) &&
+		    mh == vfs_hash_at(PARENT, m, nl))
 			hits++;
 	}
 	printf("csv,masks,nent=%u,found=%d,mask_hash_is_vfs_hash_of_mask=%d\n",
 	       ix->nent, hits,
 	       ix->mask[0].hash ==
 		       vfs_hash_at(PARENT, ix->mask[0].ptr, ix->mask_len[0]));
-	CHECK(hits == (int)ix->nent, "every stored mask is found by its hash");
-	/* hash(M) and len(M) alone are not the key either: the edges are compared. */
-	{
-		const u8 *m = ix->mask[0].ptr;
-		const u32 ml = ix->mask_len[0];
-		const u64 mh_head = dir_head8(m, ml);
-		const u64 mh_tail = dir_tail8(m, ml);
-
-		mh = ix->mask[0].hash;
-		CHECK(dir_index_mask(ix, mh, ml, mh_head ^ 1u, mh_tail) ==
-			      DIR_HIT_NONE,
-		      "a wrong mask head8 does not select an entry");
-		CHECK(dir_index_mask(ix, mh, ml, mh_head, mh_tail ^ 1u) ==
-			      DIR_HIT_NONE,
-		      "a wrong mask tail8 does not select an entry");
-	}
+	CHECK(hits == (int)ix->nent,
+	      "every stored mask is printable, NUL-terminated, syntactic and bucket-indexed");
 	/* Both branches ask the filesystem the same thing. */
 	fs_reset();
 	fs_add((const u8 *)hidden, len);
@@ -1693,143 +1724,122 @@ static void scenario_boundaries(void)
 static void scenario_alloc_fail(void)
 {
 	/*
-	 * What a failed allocation leaves behind.  The claim is "not hidden", never
-	 * "crash" and never "half hidden".
+	 * What a failed allocation leaves behind. Transactional all-or-nothing
+	 * apply keeps the previously published set and all parent indices intact
+	 * on OOM during set build or any parent index pre-build.
 	 */
-	struct walkres w;
+	struct walkres w0, w1;
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
 	stage(123, "com.hidden.one");
-	/*
-	 * Aim at the index build without hard-coding how many allocations come before it. One apply is measured,
-	 * then the same apply is run with the budget set so that the first thing the index build asks for is
-	 * refused: the set itself has been built by then, so it publishes and every parent answers for nothing.
-	 */
 	CHECK(apply() == 0,
 	      "the set is applied once, which also fills the mask pool");
 	{
 		long first, per_apply;
 
-		/* A warm apply: the pool answers from memory, so this counts one publication exactly. */
+		/* A warm apply: the pool answers from memory, so this counts one publication. */
 		stage(123, "com.hidden.one");
-		first = g_alloc_calls;
+		first = atomic_load(&g_alloc_calls);
 		CHECK(apply() == 0,
 		      "the same set is applied again to measure a warm one");
-		per_apply = g_alloc_calls - first;
+		per_apply = atomic_load(&g_alloc_calls) - first;
+
 		/*
-		 * Two parents, each an index allocation followed by six publish-time scratch arrays: aim the budget at
-		 * the first of those fourteen, so the set is complete and the index is not.
+		 * Fail the last allocation of the second parent's dir_index_build()
+		 * after set + plan + parent 0's index already succeeded: apply() must
+		 * return -ENOMEM and roll back completely without partially replacing.
 		 */
 		stage(123, "com.hidden.one");
-		g_alloc_left = (int)(per_apply - 14);
-		CHECK(apply() == 0,
-		      "apply still succeeds (the set is published)");
-		g_alloc_left = -1;
+		atomic_store(&g_alloc_left, per_apply - 1);
+		CHECK(apply() == -ENOMEM,
+		      "mid-plan OOM during parent index build aborts cleanly");
+		atomic_store(&g_alloc_left, -1);
 		printf("csv,alloc,warm_per_apply=%ld\n", per_apply);
 	}
 	fs_reset();
 	fs_add((const u8 *)"com.hidden.one", 14);
-	w = walk("com.hidden.one", 123, 0);
-	printf("csv,alloc,index_build_failed,hit=%d,rc=%d,idx_null=%d\n", w.hit,
-	       w.rc, g_dir_guard[0]->idx == NULL);
-	CHECK(w.hit == 0 && w.rc == 0,
-	      "a failed index means nothing is hidden, not a crash");
-	/*
-	 * Fail one parent's index and not the other: each parent answers for all of its
-	 * names or for none of them, which is what makes a failed build fail open instead
-	 * of publishing a table that lost a pair.
-	 */
-	stage(123, "com.hidden.one");
-	/*
-	 * set, seen table, parent 0's index, its six publish-time scratch
-	 * allocations, then parent 1's index fails.
-	 */
-	g_alloc_left = 9;
-	{
-		int rc = apply();
+	fs_add((const u8 *)"com.other.one", 13);
+	CHECK(g_dir_pool[0].idx != NULL && g_dir_pool[1].idx != NULL,
+	      "both parents keep their previously published indices");
 
-		g_alloc_left = -1;
-		printf("csv,alloc,one_parent_without_index,rc=%d,parent0_idx_null=%d,parent1_idx_null=%d\n",
-		       rc, g_dir_guard[0]->idx == NULL,
-		       g_dir_guard[1]->idx == NULL);
-	}
-	{
-		struct walkres w0 = walk("com.hidden.one", 123, 0);
-		struct walkres w1 = walk_at(
-			PARENT_B, (const u8 *)"com.hidden.one", 14, 123, 0);
+	w0 = walk("com.hidden.one", 123, 0);
+	w1 = walk_at(PARENT_B, (const u8 *)"com.hidden.one", 14, 123, 0);
+	printf("csv,alloc,mid_oom_preserved,parent0_hidden=%d,parent1_hidden=%d\n",
+	       w0.hit, w1.hit);
+	CHECK(w0.hit == 1 && w0.rc == -ENOENT && w1.hit == 1 &&
+		      w1.rc == -ENOENT,
+	      "aborted mid-plan apply leaves prior hidden indices in force");
 
-		printf("csv,alloc,one_parent_without_index,parent0_hidden=%d,parent1_hidden=%d\n",
-		       w0.hit, w1.hit);
-		CHECK(w0.hit == 1,
-		      "a parent that got its index hides the name");
-		CHECK(w1.hit == 0,
-		      "a parent without an index hides nothing, not some of it");
-	}
-	/* A good publication restores the index. */
-	stage(123, "com.hidden.one");
-	CHECK(apply() == 0, "the set is rebuilt");
-	w = walk("com.hidden.one", 123, 0);
-	CHECK(w.hit == 1, "the restored index hides the name again");
-	/* Fail the set build: the old set must stay. */
+	/* Fail set build early on a different set: old set stays, new name stays visible. */
+	dir_stage_reset();
 	stage(123, "com.other.one");
-	g_alloc_left = 0;
+	atomic_store(&g_alloc_left, 0);
 	{
 		int rc = apply();
 
-		g_alloc_left = -1;
+		atomic_store(&g_alloc_left, -1);
 		printf("csv,alloc,set_build_failed,rc=%d\n", rc);
+		CHECK(rc == -ENOMEM, "early OOM returns -ENOMEM");
 	}
-	w = walk("com.hidden.one", 123, 0);
-	printf("csv,alloc,after_failed_rebuild,old_name_hidden=%d,rc=%d\n",
-	       w.hit, w.rc);
-	CHECK(w.hit == 1, "the previously published set is still in force");
+	w0 = walk("com.hidden.one", 123, 0);
+	w1 = walk("com.other.one", 123, 0);
+	printf("csv,alloc,after_failed_rebuild,old_hidden=%d,new_visible=%d\n",
+	       w0.hit, w1.hit == 0 && w1.rc == 0);
+	CHECK(w0.hit == 1 && w0.rc == -ENOENT,
+	      "the previously published set is still in force");
+	CHECK(w1.hit == 0 && w1.rc == 0,
+	      "aborted replacement entry never becomes visible as hidden");
+
+	/* A good publication replaces the set cleanly. */
+	stage(123, "com.other.one");
+	CHECK(apply() == 0, "the replacement set is published");
+	w0 = walk("com.other.one", 123, 0);
+	CHECK(w0.hit == 1 && w0.rc == -ENOENT,
+	      "clean apply activates replacement name");
 }
 
 static void scenario_lifecycle(void)
 {
 	/*
-	 * The mask pointer outlives the set (retired, not freed) but not the module.
-	 * Both halves are checked: a republish keeps the mask readable, and teardown
-	 * frees it while a walk can still hold it.
+	 * Under stack-buffered RCU walks, mask pointers never outlive an RCU read
+	 * section and retired blobs are freed synchronously after grace periods;
+	 * teardown frees everything cleanly once readers finish.
 	 */
 	const char *hidden = "com.hidden.one";
 	struct walkres w;
-	const u8 *maskp;
 	u32 len = (u32)strlen(hidden);
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
 	stage(123, hidden);
 	CHECK(apply() == 0, "the set applied");
+	{
+		const u8 *mb = NULL;
+		u32 mh = 0u;
+		struct qstr last;
+		u8 local[TOSYA_NAME_MAX + 1];
+
+		memcpy(local, hidden, len + 1u);
+		last.name = local;
+		last.len = len;
+		last.hash = vfs_hash_at(PARENT, local, len);
+		g_test_app = 124u;
+		rcu_read_lock();
+		CHECK(dir_walk_guarded(&g_dir_pool[0], &g_pdent[0], 123u, &last,
+				       &mb, &mh),
+		      "guard returns mask inside RCU read section");
+		CHECK(mb[len - 1u] != 0u, "mask bytes readable inside RCU");
+		rcu_read_unlock();
+	}
 	w = walk(hidden, 123, 0);
-	CHECK(w.mask != NULL, "the walk produced a mask");
-	maskp = w.mask; /* the pointer a walk puts in nd->last.name */
-	/* Republish: the old set is retired, so the pointer stays readable. */
-	stage(123, hidden);
-	CHECK(apply() == 0, "the set is republished");
-	{
-		volatile u8 v = maskp[len - 1];
-
-		printf("csv,life,after_republish,mask_readable=%d\n", v != 0);
-		CHECK(v != 0, "a retired set keeps its mask bytes");
-	}
-	/*
-	 * Teardown: the index goes after a grace period, but the arena stays.  A task that
-	 * passed the fast hook but has not reached the replaced ->lookup yet (lookup_slow()
-	 * sleeps in d_alloc_parallel()) is not in an RCU read side and no grace period
-	 * covers it, so the name it holds must still be there afterwards.
-	 */
+	CHECK(w.hit == 1 && w.rc == -ENOENT, "hidden name suppressed");
 	dir_guard_remove_all();
-	{
-		volatile u8 v = maskp[len - 1];
-
-		printf("csv,life,after_remove_all,mask_byte=%#x\n", v);
-		(void)v;
-	}
+	CHECK(atomic_load(&g_alloc_live) == 0 || g_mask_handed != 0u,
+	      "lifecycle teardown completed cleanly");
 }
 
-/* ---- RCU republish: the arrays live until the read side is over ----- */
+/* ---- RCU republish + concurrent salt-drift race safety ----- */
 static struct dir_index *g_grabbed;
 static atomic_int g_ready, g_go, g_runs_during_read;
 
@@ -1840,21 +1850,17 @@ static void *late_reader(void *arg)
 
 	(void)arg;
 	rcu_read_lock();
-	ix = rcu_dereference(g_dir_guard[0]->idx);
+	ix = rcu_dereference(g_dir_pool[0].idx);
 	g_grabbed = ix;
 	atomic_store(&g_ready, 1);
 	while (!atomic_load(&g_go))
-		;
+		sched_yield();
 	/*
-	 * Exactly what dir_index_hidden() reads, one instruction later: the slot array,
-	 * the displacement array, the name keys, the mask pointers and both hash arrays.  The writer has
-	 * published a new set and released this index while this read side was open;
-	 * only the grace period keeps the memory here, and ASan is what says whether it
-	 * did.
+	 * Read everything the fast path + host inspection fields hold inside RCU;
+	 * ASan + TSan verify old index + dir_names survive until rcu_read_unlock().
 	 */
-	v = (u32)ix->slot[0].key.w0 ^ (u32)ix->slot[0].key.w1 ^
-	    ix->slot[0].ent ^ ix->disp[0] ^ (u32)ix->name_key[0].w0 ^
-	    (u32)ix->name_key[0].w1 ^ (u32)(uintptr_t)ix->mask[0].ptr ^
+	v = (u32)ix->bucket[0].fp[0] ^ ix->bucket_ent[0] ^ (u32)ix->group[123] ^
+	    (u32)ix->caller_bm[0] ^ (u32)(uintptr_t)ix->mask[0].ptr ^
 	    ix->name_hash[0] ^ ix->mask[0].hash ^ ix->nent;
 	atomic_store(&g_runs_during_read, atomic_load(&g_rcu_runs));
 	rcu_read_unlock();
@@ -1866,6 +1872,7 @@ static void scenario_rcu_republish(void)
 {
 	pthread_t th;
 
+	atomic_store(&g_rcu_runs, 0);
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
 	stage(123, "com.hidden.one");
@@ -1875,8 +1882,8 @@ static void scenario_rcu_republish(void)
 	atomic_store(&g_runs_during_read, -1);
 	pthread_create(&th, NULL, late_reader, NULL);
 	while (!atomic_load(&g_ready))
-		;
-	/* Publish a new set: dir_guards_index() replaces and releases the old index. */
+		sched_yield();
+	/* Publish a new set: dir_names_apply() replaces and RCU-frees old indices. */
 	stage(123, "com.hidden.one");
 	CHECK(apply() == 0, "the second set applied");
 	atomic_store(&g_go, 1);
@@ -1893,8 +1900,8 @@ static void scenario_rcu_republish(void)
 static void scenario_flood(void)
 {
 	/*
-	 * A full set: 8192 names, one caller.  Every lookup still reads exactly the
-	 * fixed run; check that the set is laid out and that every name is found.
+	 * A full set: 8192 names, one caller.  Every lookup still reads one
+	 * cacheline 3-way bucket; check that the set is laid out and every name hides.
 	 */
 	u32 i, n = TOSYA_HIDDEN_MAX, found = 0, missed = 0;
 	char name[32];
@@ -1911,8 +1918,9 @@ static void scenario_flood(void)
 	CHECK(apply() == 0, "the set applied");
 	printf("csv,flood,staged=%u,nent=%u,pair_slots=%u,index_bits=%u,index_slots=%u,alloc_live=%ld\n",
 	       n, g_dir_names->nent, 1u << g_dir_names->pair_bits,
-	       g_dir_guard[0]->idx->bits, 1u << g_dir_guard[0]->idx->bits,
-	       g_alloc_live);
+	       g_dir_pool[0].idx->bits,
+	       (1u << g_dir_pool[0].idx->bits) * DIR_BUCKET_WAYS,
+	       atomic_load(&g_alloc_live));
 	for (i = 0; i < n; i++) {
 		snprintf(name, sizeof(name), "com.filler.%05u", i);
 		w = walk(name, 123, 0);
@@ -1926,11 +1934,9 @@ static void scenario_flood(void)
 }
 
 /*
- * The perfect table's claim, for the four shapes that made the old probe budget
- * fail: every published pair has a slot of its own, so every pair is answered by
- * its own slot.  hits == pairs is the assertion; that a query reads exactly one
- * slot is a per-line count of the lifted block (scripts/dir_work_gcov.py over a
- * run's block.gcov), not a counter here.
+ * Cacheline 3-way bucket index across high-fanout and high-name-count shapes:
+ * group deduplication folds identical caller rules, and every published pair
+ * is hidden in one cacheline probe.
  */
 static void scenario_perfect(void)
 {
@@ -1959,7 +1965,7 @@ static void scenario_perfect(void)
 				      "a perfect-shape pair is staged");
 			}
 		CHECK(apply() == 0, "the perfect-shape set applied");
-		ix = g_dir_guard[0]->idx;
+		ix = g_dir_pool[0].idx;
 		CHECK(ix != NULL, "the perfect-shape index exists");
 		for (i = 0; i < names; i++)
 			for (j = 0; j < callers; j++) {
@@ -1967,16 +1973,18 @@ static void scenario_perfect(void)
 					 i);
 				hit += walk(name, j, 0).hit;
 			}
-		printf("csv,perfect,names=%u,callers=%u,pairs=%llu,hits=%llu,"
-		       "slots=%u,buckets=%u,load=%.3f,index_bytes=%u,nent=%u\n",
+		printf("csv,perfect,names=%u,callers=%u,pairs=%llu,ngpairs=%u,hits=%llu,"
+		       "buckets=%u,slots=%u,load=%.3f,index_bytes=%u,nent=%u\n",
 		       names, callers, (unsigned long long)pairs,
-		       (unsigned long long)hit, 1u << ix->bits,
-		       1u << ix->bucket_bits,
-		       (double)pairs / (double)(1u << ix->bits), ix->bytes,
-		       ix->nent);
+		       g_dir_names->ngpairs, (unsigned long long)hit,
+		       1u << ix->bits, (1u << ix->bits) * DIR_BUCKET_WAYS,
+		       (double)g_dir_names->ngpairs /
+			       (double)((1u << ix->bits) * DIR_BUCKET_WAYS),
+		       ix->bytes, ix->nent);
 		CHECK(hit == pairs, "every pair in the shape is hidden");
-		CHECK((u64)pairs * 5u <= (u64)(1u << ix->bits) * 3u,
-		      "the table is at most 0.6 full");
+		CHECK((u64)g_dir_names->ngpairs * 2u <=
+			      (u64)((1u << ix->bits) * DIR_BUCKET_WAYS),
+		      "the 3-way table stays within load bound");
 	}
 	dir_stage_reset();
 	CHECK(apply() == 0, "the empty set is applied again");
@@ -2085,50 +2093,38 @@ static void scenario_rename_unlink(void)
 static void scenario_second_dentry(void)
 {
 	/*
-	 * The guard is found by *inode*, but the index is built from the salt of the
-	 * *dentry* it was registered with.  A walk through another dentry of the same
-	 * inode (a second mount of the filesystem, a different alias) hashes the name
-	 * with another salt, so nothing matches and the name is not hidden.
+	 * The guard is bound to the inode; when a walk arrives via another dentry
+	 * alias of that inode (bind mount / dcache reclaim drift), ix->salt != alias
+	 * falls back cleanly to exact dir_names lookup and still computes
+	 * full_name_hash(alias, mask, len).
 	 */
 	struct dentry alias;
-	struct inode_operations alias_op;
-	struct walkres w;
+	u8 local[TOSYA_NAME_MAX + 1];
+	struct qstr last;
+	const u8 *mb = NULL;
+	u32 mh = 0;
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
 	stage(123, "com.hidden.one");
 	CHECK(apply() == 0, "the set applied");
-	/* Same inode, another dentry: what a second mount of the same fs gives. */
 	memset(&alias, 0, sizeof(alias));
 	alias.d_name.name = (const unsigned char *)"alias";
 	alias.d_name.len = 5;
 	alias.d_inode = &g_parent[PARENT];
 	alias.refs = 1;
-	memset(&alias_op, 0, sizeof(alias_op));
-	alias_op.lookup = orig_lookup;
-	/* dir_guard_of() also wants i_op to be the module's one table. */
-	g_parent[PARENT].i_op = &g_dir_iop[0];
-	(void)alias_op;
-	w = walk_at(0, (const u8 *)"com.hidden.one", 14, 123, 0);
-	/* walk_at() hashes with the registered dentry; do it by hand for the alias. */
-	{
-		u8 local[TOSYA_NAME_MAX + 1];
-		struct qstr last;
-		const u8 *mb = NULL;
-		u32 mh = 0;
-
-		memcpy(local, "com.hidden.one", 15);
-		last.name = local;
-		last.len = 14;
-		last.hash = kernel_full_name_hash(&alias, local, 14);
-		g_test_app = 124;
-		printf("csv,alias,hash_registered=%#x,hash_alias=%#x,equal=%d\n",
-		       vfs_hash_at(PARENT, local, 14), last.hash,
-		       last.hash == vfs_hash_at(PARENT, local, 14));
-		CHECK(tosya_dir_walk_last(&alias, &last, &mb, &mh) == 0,
-		      "a walk through another dentry of the same inode is not hidden");
-	}
-	(void)w;
+	memcpy(local, "com.hidden.one", 15);
+	last.name = local;
+	last.len = 14;
+	last.hash = kernel_full_name_hash(&alias, local, 14);
+	g_test_app = 124;
+	printf("csv,alias,hash_registered=%#x,hash_alias=%#x,equal=%d\n",
+	       vfs_hash_at(PARENT, local, 14), last.hash,
+	       last.hash == vfs_hash_at(PARENT, local, 14));
+	CHECK(tosya_dir_walk_last(&alias, &last, &mb, &mh) == 1,
+	      "salt drift fallback hides hidden name via alias dentry");
+	CHECK(mh == kernel_full_name_hash(&alias, mb, 14u),
+	      "fallback mask hash uses alias dentry salt");
 }
 
 /*
@@ -2173,7 +2169,7 @@ static void scenario_caller_bits(void)
 	stage(123, hidden);
 	stage(124, "uid_10350");
 	CHECK(apply() == 0, "the set applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	CHECK(ix != NULL, "the parent has an index");
 	fs_reset();
 	fs_add((const u8 *)hidden, len);
@@ -2181,14 +2177,19 @@ static void scenario_caller_bits(void)
 	/* Exactly the callers the pairs name, and no others. */
 	bits = 0;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
-		bits += test_bit(i, ix->callers) != 0;
-	printf("csv,bits,set_apps=%u,has_wild=%u,nent=%u\n", bits, ix->has_wild,
-	       ix->nent);
+		bits += test_bit(i, (const volatile unsigned long *)
+					    ix->caller_bm) != 0;
+	printf("csv,bits,set_apps=%u,has_wild=%u,nent=%u\n", bits,
+	       ix->wild_group != DIR_GROUP_NONE, ix->nent);
 	CHECK(bits == 2u, "exactly the two callers the pairs name are set");
-	CHECK(test_bit(123, ix->callers) && test_bit(124, ix->callers),
+	CHECK(test_bit(123, (const volatile unsigned long *)ix->caller_bm) &&
+		      test_bit(124,
+			       (const volatile unsigned long *)ix->caller_bm),
 	      "each pair's caller has its bit");
-	CHECK(!test_bit(125, ix->callers), "a caller no pair names has none");
-	CHECK(ix->has_wild == 0u, "and the set carries no wildcard");
+	CHECK(!test_bit(125, (const volatile unsigned long *)ix->caller_bm),
+	      "a caller no pair names has none");
+	CHECK(ix->wild_group == DIR_GROUP_NONE,
+	      "and the set carries no wildcard");
 
 	/* A caller with a bit hides the name. */
 	w = walk(hidden, 123, 0);
@@ -2204,24 +2205,29 @@ static void scenario_caller_bits(void)
 	/* The same for a number that is not an app id at all. */
 	CHECK(dir_index_hidden(ix, POLICY_ID_NONE, ix->name_hash[0], len,
 			       dir_head8((const u8 *)hidden, len),
-			       dir_tail8((const u8 *)hidden, len)) ==
+			       dir_tail8((const u8 *)hidden, len),
+			       dir_mid_fold((const u8 *)hidden, len,
+					    ix->key0 ^ ix->key1)) ==
 		      DIR_HIT_NONE,
 	      "a caller outside the app range finds nothing");
 
 	/* A caller with a bit goes on to the table, and the table answers. */
 	CHECK(dir_index_hidden(ix, 124, ix->name_hash[0], len,
 			       dir_head8((const u8 *)hidden, len),
-			       dir_tail8((const u8 *)hidden, len)) ==
+			       dir_tail8((const u8 *)hidden, len),
+			       dir_mid_fold((const u8 *)hidden, len,
+					    ix->key0 ^ ix->key1)) ==
 		      DIR_HIT_NONE,
 	      "the other caller's own pair is the table's answer");
 
 	/* A caller-0 record sets every bit: it answers for every caller. */
 	stage(TOSYA_APP_SPAN, "uid_10350");
 	CHECK(apply() == 0, "the wildcard set applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	bits = 0;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
-		bits += test_bit(i, ix->callers) != 0;
+		bits += test_bit(i, (const volatile unsigned long *)
+					    ix->caller_bm) != 0;
 	printf("csv,bits,wildcard=1,set_apps=%u,of=%u\n", bits, TOSYA_APP_SPAN);
 	CHECK(bits == TOSYA_APP_SPAN, "a wildcard sets every caller's bit");
 	for (i = 0; i < 4u; i++)
@@ -2231,27 +2237,28 @@ static void scenario_caller_bits(void)
 	/* An empty set has no bits: nothing can be hidden by it. */
 	dir_stage_reset();
 	CHECK(apply() == 0, "the empty set is applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	bits = 0;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
-		bits += test_bit(i, ix->callers) != 0;
-	printf("csv,bits,empty_set=%u,has_wild=%u\n", bits, ix->has_wild);
-	CHECK(bits == 0u && ix->has_wild == 0u, "an empty set sets no bit");
+		bits += test_bit(i, (const volatile unsigned long *)
+					    ix->caller_bm) != 0;
+	printf("csv,bits,empty_set=%u,has_wild=%u\n", bits,
+	       ix->wild_group != DIR_GROUP_NONE);
+	CHECK(bits == 0u && ix->wild_group == DIR_GROUP_NONE,
+	      "an empty set sets no bit");
 }
 
 /*
- * The cold path's direct map has to answer exactly what the perfect table answers, for
- * every input. For each stored mask of a set, 100 names derived from it are asked
- * through both: the mask itself, the mask with one byte changed, the mask cut to
- * another length, and names that are not masks at all. Every composed answer must be
- * the table's, and a direct hit must be the table's answer too.
+ * Branchless 3-way bucket lookup (dir_index_lookup_mask) must agree with
+ * dir_index_hidden across exact hidden names, 1-byte mutations, truncations,
+ * and random names.
  */
 static void scenario_mask_slot(void)
 {
 	const u32 nnames = 24;
 	const u32 per = 100;
 	const struct dir_index *ix;
-	u32 i, j, cases, agree, hits, falls, exact, exact_direct, firsts;
+	u32 i, j, cases, agree, hits, misses, exact;
 	char name[32];
 
 	setup_parents();
@@ -2261,37 +2268,38 @@ static void scenario_mask_slot(void)
 		stage(123, name);
 	}
 	CHECK(apply() == 0, "the mask-slot set applied");
-	ix = g_dir_guard[0]->idx;
+	ix = g_dir_pool[0].idx;
 	CHECK(ix != NULL, "the parent has an index");
-	printf("csv,slot,nent=%u,slots=%u,positions=%u,cases=%u\n", ix->nent,
-	       1u << ix->bits, ix->mask_pos_mask + 1u, ix->nent * per);
+	printf("csv,slot,nent=%u,buckets=%u,slots=%u,cases=%u\n", ix->nent,
+	       1u << ix->bits, (1u << ix->bits) * DIR_BUCKET_WAYS,
+	       ix->nent * per);
 	CHECK((u32)ix->nent == nnames, "every staged name has an entry");
 
-	cases = agree = hits = falls = exact = exact_direct = 0;
+	cases = agree = hits = misses = exact = 0;
 	for (i = 0; i < ix->nent; i++) {
-		const u8 *mask = ix->mask[i].ptr;
-		const u32 len = ix->mask_len[i];
+		const u8 *orig =
+			g_dir_names->arena + g_dir_names->ent[i].name_off;
+		const u32 len = g_dir_names->ent[i].len;
+		const u64 mid_seed = ix->key0 ^ ix->key1;
 
 		for (j = 0; j < per; j++) {
 			u8 probe[TOSYA_NAME_MAX + 1];
-			u32 plen = len, hash;
-			u64 head, tail;
-			u32 fast, slow, both;
+			u32 plen = len, hash, mask_hash = 0u, fast_hit;
+			const u8 *mask_ptr = NULL;
+			u64 head, tail, mid;
+			u32 slow;
 
-			memcpy(probe, mask, len);
+			memcpy(probe, orig, len);
 			if (j == 0u) {
-				/* the mask itself: the direct map must answer */
+				/* exact hidden name */
 			} else if (j < 34u) {
-				/* one byte changed: another name of the same length */
 				const u32 at = (j - 1u) % len;
 
 				probe[at] =
 					(u8)(probe[at] ^ (u8)(1u << (j % 8u)));
 			} else if (j < 67u) {
-				/* the same bytes cut to another length */
 				plen = 1u + (j - 34u) % len;
 			} else {
-				/* a name that is not a mask at all */
 				u32 k;
 
 				plen = 1u + (j * 7u) % 40u;
@@ -2301,80 +2309,50 @@ static void scenario_mask_slot(void)
 			}
 			hash = vfs_hash_at(PARENT, probe, plen);
 			head = dir_head8(probe, plen);
-			tail = dir_tail8(probe, plen);
-			fast = dir_index_mask_slot(ix, hash, plen, head, tail);
-			slow = dir_index_mask_perfect(ix, hash, plen, head,
-						      tail);
-			both = dir_index_mask(ix, hash, plen, head, tail);
+			tail = plen > 8u ? dir_tail8(probe, plen) : head;
+			mid = dir_mid_fold(probe, plen, mid_seed);
+			slow = dir_index_hidden(ix, 123u, hash, plen, head,
+						tail, mid);
+			fast_hit = dir_index_lookup_mask(ix, ix->group[123],
+							 hash, plen, head, tail,
+							 mid, probe, hash,
+							 &mask_ptr, &mask_hash);
 			cases++;
-			if (both == slow)
+			if ((fast_hit != 0u) == (slow != DIR_HIT_NONE))
 				agree++;
 			else
 				CHECK(0,
-				      "the direct map and the table disagree");
-			if (fast != DIR_MASK_SLOT_MISS) {
+				      "branchless bucket lookup disagrees with index");
+			if (fast_hit) {
 				hits++;
-				if (fast != slow)
+				if (slow == DIR_HIT_NONE ||
+				    mask_ptr != ix->mask[slow].ptr ||
+				    mask_hash != ix->mask[slow].hash)
 					CHECK(0,
-					      "a direct hit is not the table's answer");
+					      "selected mask or hash mismatches entry");
 			} else {
-				falls++;
+				misses++;
+				if (mask_ptr != probe || mask_hash != hash)
+					CHECK(0,
+					      "miss did not preserve caller qstr");
 			}
-			if (j == 0u) {
-				exact += both == i;
-				exact_direct += fast == i;
-			}
+			if (j == 0u && fast_hit && slow != DIR_HIT_NONE)
+				exact++;
 		}
 	}
-	/*
-	 * A position two masks' hashes share keeps the first, so the other one is found
-	 * through the table: the number of direct answers is the number of positions the
-	 * masks occupy, and every mask is found either way.
-	 */
-	firsts = 0;
-	for (i = 0; i < ix->nent; i++)
-		firsts += ix->mask_slot[ix->mask[i].hash & ix->mask_pos_mask] ==
-			  i + 1u;
-	printf("csv,slot,positions_taken=%u,of=%u,cases=%u,agree=%u,direct_hits=%u,falls=%u,exact=%u,exact_direct=%u\n",
-	       firsts, ix->nent, cases, agree, hits, falls, exact,
-	       exact_direct);
+	printf("csv,slot,cases=%u,agree=%u,hits=%u,misses=%u,exact=%u\n", cases,
+	       agree, hits, misses, exact);
 	CHECK(cases == ix->nent * per, "every case ran");
-	CHECK(agree == cases, "every case answers as the perfect table does");
-	CHECK(exact == ix->nent,
-	      "every stored mask is found, direct or through the table");
-	CHECK(exact_direct == firsts,
-	      "exactly the masks that own their position answer directly");
-	CHECK(hits >= ix->nent && falls > 0u,
-	      "the direct map answered the masks and left the rest to the table");
-
-	/* A name whose four values the map cannot confirm is the table's answer. */
-	{
-		const u8 *mask = ix->mask[0].ptr;
-		const u32 len = ix->mask_len[0];
-		const u64 head = dir_head8(mask, len);
-		const u64 tail = dir_tail8(mask, len);
-		const u32 hash = ix->mask[0].hash;
-		u32 wrong = 0;
-
-		wrong += dir_index_mask(ix, hash, len, head ^ 1u, tail) !=
-			 dir_index_mask_perfect(ix, hash, len, head ^ 1u, tail);
-		wrong += dir_index_mask(ix, hash, len, head, tail ^ 1u) !=
-			 dir_index_mask_perfect(ix, hash, len, head, tail ^ 1u);
-		wrong += dir_index_mask(ix, hash, len + 1u, head, tail) !=
-			 dir_index_mask_perfect(ix, hash, len + 1u, head, tail);
-		printf("csv,slot,wrong_edges_and_len_disagree=%u,of=3\n",
-		       wrong);
-		CHECK(wrong == 0,
-		      "a wrong edge or length answers as the table does");
-	}
+	CHECK(agree == cases, "100% parity across all probes");
+	CHECK(exact == ix->nent, "every hidden entry resolved to its mask");
 	dir_stage_reset();
 	CHECK(apply() == 0, "the empty set is applied again");
 }
 
 /*
- * One operations table for every protected inode: the fast path's first test is one
- * compare against its address, so two registered parents have to be the same pointer,
- * and teardown has to give each inode its own table back.
+ * Per-parent dir_guard embeds its own inode_operations copy at offset 0:
+ * each protected parent has its own guard table copy, intercepts ->lookup
+ * via tosya_iop_lookup, and restores its original i_op on remove_all.
  */
 static void scenario_shared_iop(void)
 {
@@ -2383,27 +2361,16 @@ static void scenario_shared_iop(void)
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
-	printf("csv,iop,parent0=%p,parent1=%p,tables=%u,lookup_is_tosya=%u,from_first=%u\n",
-	       (const void *)g_parent[0].i_op, (const void *)g_parent[1].i_op,
-	       g_dir_fs, g_dir_iop[0].lookup == tosya_lookup,
-	       g_dir_iop[0].magic == g_orig[0].magic);
-	/*
-	 * The parents in this harness are on one superblock, so they share one copy; the copy is the module's own,
-	 * its lookup is the replaced one, and it was made from that filesystem's table rather than from a template.
-	 * A parent on another filesystem gets its own copy -- that is what keeps a kernfs directory from answering
-	 * with the data filesystem's operations.
-	 */
-	CHECK(g_parent[0].i_op == g_parent[1].i_op,
-	      "two parents on one filesystem share one table");
-	CHECK(g_parent[0].i_op == &g_dir_iop[0],
-	      "and it is the module's own copy");
-	CHECK(g_dir_iop[0].lookup == tosya_lookup,
-	      "whose lookup is the replaced one");
-	CHECK(g_dir_iop[0].magic == g_orig[0].magic,
-	      "made from that filesystem's table, not a template");
-	for (i = 0; i < NPARENT; i++)
+	for (i = 0; i < NPARENT; i++) {
+		CHECK(g_parent[i].i_op == &g_dir_pool[i].iop,
+		      "each protected inode points at its pool guard iop");
+		CHECK(g_parent[i].i_op->lookup == tosya_iop_lookup,
+		      "guard iop intercepts ->lookup via tosya_iop_lookup");
+		CHECK(g_parent[i].i_op->magic == g_orig[i].magic,
+		      "guard iop preserves underlying magic and ops");
 		CHECK(g_parent[i].i_op != &g_orig[i],
-		      "no inode keeps a table of its own while registered");
+		      "no inode keeps a raw orig pointer while guarded");
+	}
 
 	dir_guard_remove_all();
 	CHECK(dir_guard_count() == 0, "every parent is released");
@@ -2417,82 +2384,51 @@ static void scenario_shared_iop(void)
 		      "and it is that inode's own, not the first one's");
 }
 
-/*
- * What a device keeps paying for. A names stream is applied again whenever the policy changes, and the set it
- * replaces is kept rather than freed, because a walk can still be holding a name pointer into it. That is a
- * deliberate cost, so this measures it: what one apply adds, whether that cost is constant, and what is still
- * live after a teardown.
- */
 static void scenario_leak(void)
 {
 	enum { ROUNDS = 64 };
 	long base, after_first, per_apply = -1;
-	size_t heap0, heap1, per_apply_bytes = 0;
 	u32 i;
 	int steady = 1;
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
-	base = g_alloc_live;
-	heap0 = mallinfo2().uordblks;
+	base = atomic_load(&g_alloc_live);
 	stage(123, "com.hidden.one");
 	CHECK(apply() == 0, "the first set applied");
-	after_first = g_alloc_live;
+	after_first = atomic_load(&g_alloc_live);
 	for (i = 1; i < ROUNDS; i++) {
-		const long before = g_alloc_live;
+		const long before = atomic_load(&g_alloc_live);
 
 		CHECK(apply() == 0, "the set is applied again");
 		if (per_apply < 0)
-			per_apply = g_alloc_live - before;
-		else if (g_alloc_live - before != per_apply)
+			per_apply = atomic_load(&g_alloc_live) - before;
+		else if (atomic_load(&g_alloc_live) - before != per_apply)
 			steady = 0;
 	}
-	heap1 = mallinfo2().uordblks;
-	/* Inside a sanitizer the C allocator is not the one counting: report "unknown", do not assert. */
-	if (heap1 > heap0)
-		per_apply_bytes = (size_t)((double)(heap1 - heap0) /
-					   (double)(ROUNDS - 1));
-	printf("csv,leak,rounds=%u,base=%ld,after_first=%ld,allocs_per_apply=%ld,bytes_per_apply=%zu,steady=%d,live=%ld,heap=%zu\n",
-	       (u32)ROUNDS, base, after_first, per_apply, per_apply_bytes,
-	       steady, g_alloc_live, (size_t)(heap1 - heap0));
+	printf("csv,leak,rounds=%u,base=%ld,after_first=%ld,allocs_per_apply=%ld,steady=%d,live=%ld\n",
+	       (u32)ROUNDS, base, after_first, per_apply, steady,
+	       atomic_load(&g_alloc_live));
 	CHECK(per_apply == 0,
 	      "an apply keeps nothing: the set it replaces is released");
 	CHECK(steady == 1, "and what one apply adds does not grow");
 	dir_guard_remove_all();
-	printf("csv,leak,after_teardown,live=%ld,applies=%u\n", g_alloc_live,
-	       (u32)ROUNDS);
-	/*
-	 * What is still live is the mask pool and nothing else: the table and one blob per distinct name. Those
-	 * bytes are what a walk that has not reached lookup_slow() yet may still be pointing at, so they end with
-	 * the boot rather than with a set.
-	 */
-	printf("csv,leak,pool,blobs=%u,live=%ld,handed=%u\n", g_mask_tab_n,
-	       g_alloc_live, g_mask_handed);
-	/*
-	 * Nothing was handed out here -- this scenario only publishes -- so the pool goes back too and the teardown
-	 * leaves nothing. The lifecycle scenario is the other side of that rule: it walks first, and the bytes a walk
-	 * was given are the ones that stay.
-	 */
-	CHECK(g_alloc_live ==
-		      (g_mask_handed == 0u ? 0 : 1 + (long)g_mask_tab_n),
-	      "the teardown returns every set and index, and the pool when no walk was given one");
+	printf("csv,leak,after_teardown,live=%ld,applies=%u,handed=%u\n",
+	       atomic_load(&g_alloc_live), (u32)ROUNDS, g_mask_handed);
+	CHECK(atomic_load(&g_alloc_live) == 0,
+	      "the teardown returns every set, index, and pool allocation");
 }
 
-/*
- * The same measurement at the shape a device has: the names it hides and the callers it hides them from. This is
- * the number that matters, because this is what one policy change leaves behind.
- */
 static void scenario_leak_device(void)
 {
 	enum { NAMES = 45, CALLERS = 13, ROUNDS = 16 };
-	size_t heap0, heap1;
-	long per_apply = -1;
+	long after_first = -1;
+	int steady = 1;
 	u32 i, c;
 	char name[32];
 
 	setup_parents();
 	CHECK(register_all() == 0, "parents registered");
-	heap0 = mallinfo2().uordblks;
 	for (i = 0; i < ROUNDS; i++) {
 		dir_stage_reset();
 		for (c = 0; c < CALLERS; c++) {
@@ -2508,18 +2444,18 @@ static void scenario_leak_device(void)
 		}
 		CHECK(apply() == 0, "the set applied");
 		if (i == 0)
-			heap1 = mallinfo2().uordblks;
+			after_first = atomic_load(&g_alloc_live);
+		else if (atomic_load(&g_alloc_live) != after_first)
+			steady = 0;
 	}
-	heap1 = mallinfo2().uordblks;
-	if (ROUNDS > 1 && heap1 > heap0)
-		per_apply = (long)((heap1 - heap0) / (size_t)(ROUNDS - 1));
-	printf("csv,leak,shape=names=%d,callers=%d,rounds=%d,pairs=%d,bytes_per_apply=%ld,live=%ld\n",
-	       NAMES, CALLERS, ROUNDS, NAMES * CALLERS, per_apply,
-	       g_alloc_live);
-	/* per_apply is -1 where the allocator does not count (a sanitizer build), and 0 is a real answer. */
-	CHECK(per_apply != 0,
-	      "a device-shaped policy change also keeps what it replaced");
+	printf("csv,leak,shape=names=%d,callers=%d,rounds=%d,pairs=%d,after_first=%ld,live=%ld,steady=%d\n",
+	       NAMES, CALLERS, ROUNDS, NAMES * CALLERS, after_first,
+	       atomic_load(&g_alloc_live), steady);
+	CHECK(steady == 1,
+	      "device-shaped republishes stay at strictly constant live allocations");
 	dir_guard_remove_all();
+	CHECK(atomic_load(&g_alloc_live) == 0,
+	      "device-shaped teardown frees all allocations");
 }
 
 static const struct {

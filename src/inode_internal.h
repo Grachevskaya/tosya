@@ -51,7 +51,7 @@ extern u32 g_shadow_n;
 extern struct mutex g_shadow_lock;
 #endif
 
-void tosya_index_rebuild_locked(void);
+bool tosya_index_rebuild_locked(void);
 struct tosya_shadow *tosya_index_get(u32 dev, u64 ino);
 void tosya_index_free_locked(void);
 /* TOSYA_SHADOW_END */

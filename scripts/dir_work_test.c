@@ -65,6 +65,8 @@ struct inode {
 	const struct inode_operations *i_op;
 	struct super_block *i_sb;
 	unsigned long i_ino;
+	unsigned int i_mode;
+	unsigned int i_nlink;
 	int refs;
 };
 struct dentry {
@@ -75,6 +77,13 @@ struct dentry {
 	const struct dentry_operations *d_op;
 	int refs;
 };
+
+#ifndef S_IFDIR
+#define S_IFDIR 0040000u
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & 0170000u) == S_IFDIR)
+#endif
 
 #define __rcu
 #define unlikely(x) (x)
@@ -177,6 +186,19 @@ static void module_put(struct module *m)
 		g_w.unlock_write++; \
 	} while (0)
 
+#define DEFINE_SPINLOCK(x) int x
+#define spin_lock(x)       \
+	do {               \
+		(void)(x); \
+	} while (0)
+#define spin_unlock(x)     \
+	do {               \
+		(void)(x); \
+	} while (0)
+#define smp_wmb() \
+	do {      \
+	} while (0)
+
 #define READ_ONCE(x) (g_w.ordered++, (x))
 #define WRITE_ONCE(x, v)       \
 	do {                   \
@@ -224,9 +246,20 @@ static int g_warned;
  * one, or 0 for a caller that has no tag at all.
  */
 static u32 g_test_app;
+static u32 g_test_fsuid = 10123u;
+static bool g_test_pending;
 static u32 tosya_tag_app(void)
 {
 	return g_test_app;
+}
+static u32 current_fsuid(void)
+{
+	return g_test_fsuid;
+}
+#define __kuid_val(u) (u)
+static bool tosya_tag_pending(void)
+{
+	return g_test_pending;
 }
 
 static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
@@ -352,7 +385,7 @@ static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 	(void)dir;
 	(void)flags;
 	g_w.orig_lookup++;
-	if (dentry->d_name.len > 0 && (dentry->d_name.name[0] & 0x80u) != 0u) {
+	if (dir_name_is_mask_syntax(dentry->d_name.name, dentry->d_name.len)) {
 		d_add(dentry, NULL);
 		return NULL;
 	}
@@ -379,6 +412,8 @@ static void setup_parents(void)
 		g_parent[i].i_op = &g_orig[i];
 		g_parent[i].i_sb = &g_sb;
 		g_parent[i].i_ino = 1000ul + (unsigned long)i;
+		g_parent[i].i_mode = S_IFDIR | 0755u;
+		g_parent[i].i_nlink = 2u;
 		g_parent[i].refs = 1;
 		memset(&g_pdent[i], 0, sizeof(g_pdent[i]));
 		g_pdent[i].d_name.name = (const unsigned char *)"parent";

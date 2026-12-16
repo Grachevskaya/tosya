@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/kernel.h>
 #include <linux/module.h>
+#if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+#include <linux/random.h>
+#include <linux/stackprotector.h>
+#endif
 #include <linux/version.h>
 
 #include <linux/workqueue.h>
@@ -48,27 +52,56 @@ void tosya_debug_init(bool on)
 #endif
 }
 
+#if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+/*
+ * android12-5.10 DDK builds with Clang 12, which lacks ARM64 sysreg per-task
+ * stack canaries and emits references to global __stack_chk_guard. Kernels
+ * rebuilt with Clang >= 13 enable CONFIG_STACKPROTECTOR_PER_TASK and omit
+ * __stack_chk_guard from vmlinux. Provide a module-local canary initialized
+ * before any stack-protected function executes so the module loads on both.
+ */
+unsigned long __stack_chk_guard __ro_after_init
+	__attribute__((visibility("hidden")));
+
+static noinline int __init tosya_init_body(void)
+#else
 static int __init tosya_init(void)
+#endif
 {
+	int installed;
+
 	if (policy_init())
 		return -ENOMEM;
 
 	tosya_debug_init(tosya_debug);
 
-	/* The protected parents are resolved before anything can ask for them:
-	 * a names stream that arrived first would have nowhere to land. */
-	tosya_dir_init();
-	netlink_init();
 	/* An inline tier may pin this module and publish a kernel entry below.
 	 * Module-loader failure frees even pinned modules: no error return after
 	 * this point. Individual unsupported tiers report their own status. */
-	pr_info("tosya: ready (%d hook(s))\n", hooks_install());
+	installed = hooks_install();
+	tosya_dir_init();
+	netlink_init();
+	pr_info("tosya: ready (%d hook(s))\n", installed);
 
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 	list_del(&THIS_MODULE->list);
 
 	return 0;
 }
+
+#if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+static int __init __attribute__((no_stack_protector)) tosya_init(void)
+{
+	unsigned long canary;
+
+	get_random_bytes(&canary, sizeof(canary));
+	canary ^= LINUX_VERSION_CODE;
+	canary &= CANARY_MASK;
+	WRITE_ONCE(__stack_chk_guard, canary);
+	barrier();
+	return tosya_init_body();
+}
+#endif
 
 static void __exit tosya_exit(void)
 {

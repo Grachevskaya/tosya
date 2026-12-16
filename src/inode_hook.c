@@ -90,7 +90,7 @@ static struct tosya_shadow *shadow_find_locked(u32 dev, u64 ino)
 		return s;
 	for (i = g_shadow_stream_base; i < g_shadow_n; i++) {
 		s = g_shadow[i];
-		if (!s->parked && s->dev == dev && s->ino == ino)
+		if (!READ_ONCE(s->parked) && s->dev == dev && s->ino == ino)
 			return s;
 	}
 	return NULL;
@@ -148,22 +148,30 @@ __maybe_unused static void shadow_drop_id(u32 dev, u64 ino)
 	if (s == NULL)
 		return;
 	// Park the record; freed after eviction or unload, dropped from index at stream END.
-	s->parked = true;
+	WRITE_ONCE(s->parked, true);
 }
 
-/* Mark a shadowed record for RCU reclamation when its inode is evicted. */
+/*
+ * Mark a shadowed record for RCU reclamation when its inode is evicted.
+ * Must remain lock-free: android_vh_evict runs inside tracepoint
+ * preempt_disable_notrace() context where sleeping on g_shadow_lock is illegal.
+ */
 void tosya_apk_shadow_reclaim(struct inode *inode)
 {
-	const struct file_operations *op = READ_ONCE(inode->i_fop);
+	const struct file_operations *op;
 	struct tosya_shadow *s;
 
-	if (op == NULL || op->open != tosya_shadow_open)
+	if (inode == NULL)
 		return;
-	s = container_of(op, struct tosya_shadow, fops);
-	mutex_lock(&g_shadow_lock);
-	WRITE_ONCE(s->parked, true);
-	WRITE_ONCE(s->reclaimed, true);
-	mutex_unlock(&g_shadow_lock);
+	rcu_read_lock();
+	op = READ_ONCE(inode->i_fop);
+	if (op != NULL && op->open == tosya_shadow_open) {
+		s = container_of(op, struct tosya_shadow, fops);
+		WRITE_ONCE(s->parked, true);
+		smp_wmb();
+		WRITE_ONCE(s->reclaimed, true);
+	}
+	rcu_read_unlock();
 }
 
 /* Attach our fops copy to @inode if tracked; @locked indicates g_shadow_lock is held. */
@@ -227,7 +235,7 @@ static u32 shadow_snapshot(struct tosya_shadow_key *keys, u32 max)
 	for (i = 0; i < g_shadow_n && n < max; i++) {
 		struct tosya_shadow *s = g_shadow[i];
 
-		if (s->parked || READ_ONCE(s->orig_fops) != NULL)
+		if (READ_ONCE(s->parked) || READ_ONCE(s->orig_fops) != NULL)
 			continue;
 		keys[n].dev = s->dev;
 		keys[n].ino = s->ino;
@@ -294,7 +302,7 @@ void tosya_apk_shadow_sweep(void)
 	for (i = 0; i < g_shadow_n; i++) {
 		struct tosya_shadow_key key;
 
-		if (g_shadow[i]->parked ||
+		if (READ_ONCE(g_shadow[i]->parked) ||
 		    READ_ONCE(g_shadow[i]->orig_fops) != NULL)
 			continue;
 		key.dev = g_shadow[i]->dev;
@@ -327,35 +335,82 @@ int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
 	return shadow_arm(dev, ino, uid);
 }
 
+static u32 shadow_detach_reclaimed_locked(struct rcu_head **reap)
+{
+	u32 i, detached = 0;
+
+	for (i = 0; i < g_shadow_n;) {
+		struct tosya_shadow *s = g_shadow[i];
+
+		if (!READ_ONCE(s->reclaimed)) {
+			i++;
+			continue;
+		}
+		WRITE_ONCE(s->parked, true);
+		s->rcu.next = *reap;
+		*reap = &s->rcu;
+		g_shadow[i] = g_shadow[--g_shadow_n];
+		detached++;
+	}
+	return detached;
+}
+
+static void shadow_restore_reclaimed_locked(struct rcu_head **reap)
+{
+	while (*reap != NULL) {
+		struct tosya_shadow *s =
+			container_of(*reap, struct tosya_shadow, rcu);
+
+		*reap = s->rcu.next;
+		s->rcu.next = NULL;
+		if (g_shadow_n < TOSYA_APK_MAX)
+			g_shadow[g_shadow_n++] = s;
+	}
+}
+
+static void shadow_free_reclaimed(struct rcu_head *reap)
+{
+	while (reap != NULL) {
+		struct tosya_shadow *s =
+			container_of(reap, struct tosya_shadow, rcu);
+
+		reap = reap->next;
+		s->rcu.next = NULL;
+		kvfree_rcu(s, rcu);
+	}
+}
+
 /* Publish rebuilt cuckoo index, sweep cached inodes, and RCU-free reclaimed records. */
 u32 tosya_apk_stream_finish(void)
 {
+	struct rcu_head *reap = NULL;
 	u32 i, left = 0, attached = 0;
 
 	mutex_lock(&g_shadow_lock);
-	tosya_index_rebuild_locked();
+	(void)shadow_detach_reclaimed_locked(&reap);
+	if (!tosya_index_rebuild_locked())
+		shadow_restore_reclaimed_locked(&reap);
 	g_shadow_stream_base = g_shadow_n;
 	mutex_unlock(&g_shadow_lock);
+	shadow_free_reclaimed(reap);
+	reap = NULL;
 
 	tosya_apk_shadow_sweep();
 
 	mutex_lock(&g_shadow_lock);
-	for (i = 0; i < g_shadow_n;) {
-		if (!g_shadow[i]->reclaimed) {
-			i++;
-			continue;
-		}
-		kvfree_rcu(g_shadow[i], rcu);
-		g_shadow[i] = g_shadow[--g_shadow_n];
+	if (shadow_detach_reclaimed_locked(&reap) != 0) {
+		if (!tosya_index_rebuild_locked())
+			shadow_restore_reclaimed_locked(&reap);
 	}
 	g_shadow_stream_base = g_shadow_n;
 	for (i = 0; i < g_shadow_n; i++)
-		if (!g_shadow[i]->parked) {
+		if (!READ_ONCE(g_shadow[i]->parked)) {
 			left++;
-			if (g_shadow[i]->orig_fops != NULL)
+			if (READ_ONCE(g_shadow[i]->orig_fops) != NULL)
 				attached++;
 		}
 	mutex_unlock(&g_shadow_lock);
+	shadow_free_reclaimed(reap);
 	pr_info("tosya: apk records: %u active, %u have encountered an inode\n",
 		left, attached);
 	return left;
@@ -370,11 +425,13 @@ void __nocfi tosya_apk_remove(void)
 		g_user_get_super = (void *)tosya_sym("user_get_super");
 	mutex_lock(&g_shadow_lock);
 	for (i = 0; i < g_shadow_n; i++) {
+		const struct file_operations *orig;
 		struct tosya_shadow *s = g_shadow[i];
 		struct super_block *sb;
 		struct inode *inode;
 
-		if (s->orig_fops == NULL || g_user_get_super == NULL) {
+		orig = READ_ONCE(s->orig_fops);
+		if (orig == NULL || g_user_get_super == NULL) {
 			unresolved++;
 			continue;
 		}
@@ -386,7 +443,7 @@ void __nocfi tosya_apk_remove(void)
 		inode = ilookup(sb, s->ino);
 		if (inode != NULL) {
 			if (READ_ONCE(inode->i_fop) == &s->fops)
-				WRITE_ONCE(inode->i_fop, s->orig_fops);
+				WRITE_ONCE(inode->i_fop, orig);
 			iput(inode);
 		}
 		drop_super(sb);
@@ -394,14 +451,14 @@ void __nocfi tosya_apk_remove(void)
 	if (unresolved != 0)
 		pr_info("tosya: %u apk record(s) had no inode to put back at unload\n",
 			unresolved);
+	WRITE_ONCE(g_shadow_dev_n, 0);
+	tosya_index_free_locked();
 	for (i = 0; i < g_shadow_n; i++) {
 		kfree(g_shadow[i]);
 		g_shadow[i] = NULL;
 	}
 	g_shadow_n = 0;
 	g_shadow_stream_base = 0;
-	WRITE_ONCE(g_shadow_dev_n, 0);
-	tosya_index_free_locked();
 	mutex_unlock(&g_shadow_lock);
 }
 /* TOSYA_SHADOW_END */

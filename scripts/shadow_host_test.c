@@ -58,8 +58,17 @@ static void host_mutex_unlock(int *lock)
 }
 #define mutex_lock(x) host_mutex_lock(x)
 #define mutex_unlock(x) host_mutex_unlock(x)
-#define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x)                                         \
+	({                                                   \
+		__typeof__(x) _ro;                           \
+		__atomic_load(&(x), &_ro, __ATOMIC_RELAXED); \
+		_ro;                                         \
+	})
+#define WRITE_ONCE(x, v)                                      \
+	do {                                                  \
+		__typeof__(x) _wo = (v);                      \
+		__atomic_store(&(x), &_wo, __ATOMIC_RELAXED); \
+	} while (0)
 #define container_of(ptr, type, member) \
 	((type *)(-(ptrdiff_t)offsetof(type, member) + (char *)(ptr)))
 #define TOSYA_DEBUG_ON() 0
@@ -267,7 +276,7 @@ static void setup_b(int held)
  * contention scenario does. RCU is not among them: it comes from the stub, where a reader holds
  * the read side for as long as it is in a table.
  */
-#define smp_wmb() ((void)0)
+#define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
 #define lockdep_is_held(lock) (1)
 #define pr_warn_once(...) ((void)0)
 #define S_ISREG(m) ((0170000 & (m)) == 0100000)
@@ -454,23 +463,25 @@ static void scenario_reads(void)
  */
 static void scenario_reclaim(void)
 {
+	const u32 dev = tosya_encode_dev(g_sb.s_dev);
+
 	setup_a(1);
-	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	assert(shadow_arm(dev, 100, 10123) == 0);
 	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	assert(g_shadow_n == 1);
 
-	// The inode cache gives the inode up: the hook marks the record before the original runs.
 	tosya_apk_shadow_reclaim(g_a);
 	assert(g_shadow[0]->reclaimed);
-	assert(shadow_find(tosya_encode_dev(g_sb.s_dev), 100) == NULL);
+	assert(shadow_find(dev, 100) == NULL);
 
+	g_a->i_fop = &ops_a;
 	assert(tosya_apk_stream_finish() == 0);
 	assert(g_shadow_n == 0);
-	assert(tosya_index_get(tosya_encode_dev(g_sb.s_dev), 100) == NULL);
+	assert(tosya_index_get(dev, 100) == NULL);
 
 	// The file coming back is a new inode and a new record, not the freed one.
-	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	assert(shadow_arm(dev, 100, 10123) == 0);
 	assert(g_shadow_n == 1);
 	assert(!g_shadow[0]->reclaimed);
 	tosya_apk_remove();

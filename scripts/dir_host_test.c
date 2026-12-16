@@ -68,6 +68,8 @@ struct inode {
 	const struct inode_operations *i_op;
 	struct super_block *i_sb;
 	unsigned long i_ino;
+	unsigned int i_mode;
+	unsigned int i_nlink;
 	int refs;
 };
 struct dentry {
@@ -78,6 +80,13 @@ struct dentry {
 	const struct dentry_operations *d_op;
 	int refs;
 };
+
+#ifndef S_IFDIR
+#define S_IFDIR 0040000u
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & 0170000u) == S_IFDIR)
+#endif
 
 #define __rcu
 #define unlikely(x) (x)
@@ -145,6 +154,19 @@ static void module_put(struct module *m)
 		(void)(x); \
 	} while (0)
 
+#define DEFINE_SPINLOCK(x) int x
+#define spin_lock(x)       \
+	do {               \
+		(void)(x); \
+	} while (0)
+#define spin_unlock(x)     \
+	do {               \
+		(void)(x); \
+	} while (0)
+#define smp_wmb() \
+	do {      \
+	} while (0)
+
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_load_acquire(p) (*(p))
@@ -178,9 +200,20 @@ static int g_warned;
  * one, or 0 for a caller that has no tag at all.
  */
 static u32 g_test_app;
+static u32 g_test_fsuid = 10123u;
+static bool g_test_pending;
 static u32 tosya_tag_app(void)
 {
 	return g_test_app;
+}
+static u32 current_fsuid(void)
+{
+	return g_test_fsuid;
+}
+#define __kuid_val(u) (u)
+static bool tosya_tag_pending(void)
+{
+	return g_test_pending;
 }
 
 /*
@@ -330,8 +363,8 @@ static struct dentry *orig_lookup(struct inode *dir, struct dentry *dentry,
 	g_orig_hash = dentry->d_name.hash;
 	memcpy(g_orig_name, dentry->d_name.name, dentry->d_name.len);
 	g_orig_name[dentry->d_name.len] = '\0';
-	/* Synthetic masks set the high bit on every byte, so no filesystem holds them. */
-	if (dentry->d_name.len > 0 && (dentry->d_name.name[0] & 0x80u) != 0u) {
+	/* Synthetic masks satisfy dir_name_is_mask_syntax(), so no filesystem holds them. */
+	if (dir_name_is_mask_syntax(dentry->d_name.name, dentry->d_name.len)) {
 		d_add(dentry, NULL);
 		return NULL;
 	}
@@ -358,6 +391,8 @@ static void setup_parents(void)
 		g_parent[i].i_op = &g_orig[i];
 		g_parent[i].i_sb = &g_sb;
 		g_parent[i].i_ino = 1000ul + (unsigned long)i;
+		g_parent[i].i_mode = S_IFDIR | 0755u;
+		g_parent[i].i_nlink = 2u;
 		g_parent[i].refs = 1;
 
 		memset(&g_pdent[i], 0, sizeof(g_pdent[i]));
@@ -375,6 +410,9 @@ static void setup_parents(void)
 	g_parent[NPARENT].i_op = &g_orig[NPARENT];
 	g_parent[NPARENT].i_sb = &g_sb;
 	g_parent[NPARENT].i_ino = 2000;
+	g_parent[NPARENT].i_mode = S_IFDIR | 0755u;
+	g_parent[NPARENT].i_nlink = 2u;
+	g_parent[NPARENT].refs = 1;
 }
 
 static int register_all(void)
@@ -423,6 +461,7 @@ struct walk {
 	unsigned char name[TOSYA_NAME_MAX + 1];
 	int original; /* the qstr still points at the walk's own buffer */
 	struct dentry *res;
+	int found;
 	int orig_calls;
 	int d_add_calls;
 	u32 slow_hash;
@@ -472,6 +511,7 @@ static void walk_one(int parent, const char *name, struct walk *w, int slow)
 	w->orig_calls = g_orig_calls;
 	w->d_add_calls = g_d_add_calls;
 	w->slow_hash = d.d_name.hash;
+	w->found = d.d_inode != NULL;
 	if (d.d_inode == NULL)
 		w->res = NULL;
 }
@@ -515,9 +555,10 @@ static struct hit guard_hit(int parent, u32 app, const char *name, u32 len)
 	if (h.ix == NULL)
 		return h;
 	h.hash = parent_hash(parent, (const u8 *)name, len);
-	h.idx = dir_index_hidden(h.ix, app, h.hash, len,
-				 dir_head8((const u8 *)name, len),
-				 dir_tail8((const u8 *)name, len));
+	h.idx = dir_index_hidden(
+		h.ix, app, h.hash, len, dir_head8((const u8 *)name, len),
+		dir_tail8((const u8 *)name, len),
+		dir_mid_fold((const u8 *)name, len, h.ix->key0 ^ h.ix->key1));
 	if (h.idx != DIR_HIT_NONE) {
 		h.hit = 1u;
 		h.ent_len = h.ix->mask_len[h.idx];
@@ -538,8 +579,8 @@ static void check_copies(void)
 	for (i = 0; i < NPARENT; i++) {
 		CHECK(g_parent[i].i_op == &g_dir_pool[i].iop,
 		      "each protected inode points at its own pool guard iop");
-		CHECK(g_parent[i].i_op->lookup == orig_lookup,
-		      "the copied table keeps orig_lookup directly");
+		CHECK(g_parent[i].i_op->lookup == tosya_iop_lookup,
+		      "the copied table intercepts ->lookup via tosya_iop_lookup");
 		CHECK(g_parent[i].i_op->permission == g_orig[i].permission,
 		      "permission is unchanged");
 		CHECK(g_parent[i].i_op->get_link == g_orig[i].get_link,
@@ -754,10 +795,7 @@ static void check_hash_from_parent_index(void)
 	      "the two salts give the same mask different hashes");
 	CHECK(w0.hash == parent_hash(0, w0.name, w0.len),
 	      "the stored value is full_name_hash(parent, M)");
-	CHECK(w0.hash != dir_mask_hash(w0.name, w0.len),
-	      "the walk uses the index, not a hash of the mask bytes");
-	printf("table_hash,parent0=0x%x,parent1=0x%x,recomputed=0x%x\n",
-	       w0.hash, w1.hash, dir_mask_hash(w0.name, w0.len));
+	printf("table_hash,parent0=0x%x,parent1=0x%x\n", w0.hash, w1.hash);
 }
 
 /*
@@ -795,8 +833,10 @@ static void check_index_cost(void)
 
 	CHECK(h.hash == ix0->name_hash[0],
 	      "the query hash is the first parent's stored hash(N)");
-	CHECK(mask != NULL && mask_len == 14 && (mask[0] & 0x80u) != 0u,
-	      "the stored mask has high-bit bytes");
+	CHECK(mask != NULL && mask_len == 14 && mask[mask_len] == '\0' &&
+		      mask[0] < 0x80u &&
+		      dir_name_is_mask_syntax(mask, mask_len),
+	      "the stored mask is NUL-terminated ASCII matching mask syntax");
 	CHECK(ix0->mask[0].hash != ix1->mask[0].hash,
 	      "different parents give the same mask different VFS hashes");
 	h = guard_hit(0, 123, miss_name, 14);
@@ -830,14 +870,10 @@ static void check_token(void)
 	CHECK(dir_names_apply() == 0, "the set is applied under a new token");
 	walk_one(0, "com.hidden.one", &w, 1);
 	CHECK(w.hit == 1, "the new token still hides the name");
-	/*
-	 * The mask pool is keyed by the name's hash and length, not by the token: the mask only has to be a name no
-	 * directory holds, so one made under one token answers for the same name under the next, and the pool is
-	 * bounded by the names this device hides rather than by token changes. What must hold is that answer: the
-	 * name stays hidden.
-	 */
 	CHECK(w.len == first_len,
 	      "the mask keeps the name's length across a token change");
+	CHECK(memcmp(w.name, first, first_len) != 0,
+	      "a new token derives a fresh mask instead of leaking the old one");
 	memcpy(g_test_token, g_default_token, sizeof(g_test_token));
 }
 
