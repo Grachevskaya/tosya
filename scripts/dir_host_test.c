@@ -91,7 +91,7 @@ static inline bool is_err(const void *p)
 #define ERR_PTR(e) ((void *)(long)(e))
 #define PTR_ERR(p) ((long)(p))
 #define container_of(ptr, type, member) \
-	((type *)((char *)(ptr) - offsetof(type, member)))
+	((type *)(-(ptrdiff_t)offsetof(type, member) + (char *)(ptr)))
 
 static void *kzalloc(size_t n, int flags)
 {

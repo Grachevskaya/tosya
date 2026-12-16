@@ -23,7 +23,7 @@ struct dir_ent {
 
 // Packed pair slot: upper 16 bits = app id, lower 16 bits = entry index + 1 (0 = empty).
 #define DIR_PAIR_APP(slot) ((slot) >> 16)
-#define DIR_PAIR_ENT(slot) ((slot) & 0xffffu)
+#define DIR_PAIR_ENT(slot) (0xffffu & (slot))
 #define DIR_PAIR_MAKE(app, ent) ((((u32)(app)) << 16) | (u32)(ent))
 
 #define DIR_HIT_NONE 0xffffffffu

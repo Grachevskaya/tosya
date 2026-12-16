@@ -61,7 +61,7 @@ static void host_mutex_unlock(int *lock)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(ptr, type, member) \
-	((type *)((char *)(ptr) - offsetof(type, member)))
+	((type *)(-(ptrdiff_t)offsetof(type, member) + (char *)(ptr)))
 #define TOSYA_DEBUG_ON() 0
 #define pr_info(...) ((void)0)
 #define pr_info_once(...) ((void)0)
@@ -270,7 +270,7 @@ static void setup_b(int held)
 #define smp_wmb() ((void)0)
 #define lockdep_is_held(lock) (1)
 #define pr_warn_once(...) ((void)0)
-#define S_ISREG(m) (((m) & 0170000) == 0100000)
+#define S_ISREG(m) ((0170000 & (m)) == 0100000)
 #define new_decode_dev(dev) (dev)
 
 /* What the block asks of the kernel around the table it installs: the lookup helper it calls under
