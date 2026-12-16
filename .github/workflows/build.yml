@@ -36,8 +36,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check formatting
-        # Inside the image on purpose: it carries the clang-format this repository is written
-        # against, and a bare runner disagrees with it about the spacing written inside braces.
+        if: matrix.kmi == 'android17-6.18'
+        # Run once in the newest DDK image (clang-format 22); android12-5.10 carries clang-format 12
+        # which rejects InheritParentConfig and disagrees with modern clang-format on ternary wrapping.
         run: bash scripts/check-format.sh
       - name: Build
         run: |
