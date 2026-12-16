@@ -60,11 +60,59 @@ static int resolve_allocators(void)
 	return g_alloc ? 0 : -EOPNOTSUPP;
 }
 
-static noinline bool __nocfi valid_vmap_range(unsigned long start,
-					      unsigned long end)
+static noinline bool __nocfi is_vmap_va(unsigned long va)
 {
-	return start < end && g_is_vmap((void *)start) &&
-	       g_is_vmap((void *)(end - 1));
+	return g_is_vmap((void *)va);
+}
+
+static bool valid_vmap_range(unsigned long start, unsigned long end)
+{
+	return start < end && is_vmap_va(start) && is_vmap_va(end - 1);
+}
+
+static bool clamp_vmap_range(unsigned long *start_p, unsigned long *end_p)
+{
+	unsigned long start = ALIGN(*start_p, PAGE_SIZE);
+	unsigned long end = *end_p & PAGE_MASK;
+	bool lo_ok, hi_ok;
+
+	if (start >= end || end - start < 2 * PAGE_SIZE)
+		return false;
+	lo_ok = is_vmap_va(start);
+	hi_ok = is_vmap_va(end - 1);
+	if (!lo_ok && !hi_ok)
+		return false;
+	if (!lo_ok) {
+		unsigned long lo = start, hi = end - PAGE_SIZE;
+
+		while (lo + PAGE_SIZE < hi) {
+			unsigned long mid = (lo + ((hi - lo) >> 1)) & PAGE_MASK;
+
+			if (is_vmap_va(mid))
+				hi = mid;
+			else
+				lo = mid;
+		}
+		start = hi;
+	} else if (!hi_ok) {
+		unsigned long lo = start, hi = end;
+
+		while (lo + PAGE_SIZE < hi) {
+			unsigned long mid = (lo + ((hi - lo) >> 1)) & PAGE_MASK;
+
+			if (is_vmap_va(mid - 1))
+				lo = mid;
+			else
+				hi = mid;
+		}
+		end = lo;
+	}
+	if (start >= end || end - start < 2 * PAGE_SIZE ||
+	    !valid_vmap_range(start, end))
+		return false;
+	*start_p = start;
+	*end_p = end;
+	return true;
 }
 
 static noinline void *__nocfi allocate_range(unsigned long start,
@@ -84,8 +132,7 @@ static void *try_range(unsigned long start, unsigned long end)
 	void *allocation;
 	unsigned long addr;
 
-	if (start >= end || end - start < 2 * PAGE_SIZE ||
-	    !valid_vmap_range(start, end))
+	if (!clamp_vmap_range(&start, &end))
 		return NULL;
 	allocation = allocate_range(start, end);
 	if (!allocation)
@@ -102,30 +149,39 @@ static void *try_range(unsigned long start, unsigned long end)
 	return (void *)addr;
 }
 
-int tosya_inline_alloc(struct tosya_inline_region *region, unsigned long target)
+int tosya_inline_alloc(struct tosya_inline_region *region,
+		       unsigned long min_site, unsigned long max_site)
 {
 	unsigned long image_start, image_end, start, end;
 	void *allocation;
 	int rc;
 
-	if (!region || region->addr || !target || (target & 3))
+	if (!region || region->addr || !min_site || min_site > max_site ||
+	    (min_site & 3) || (max_site & 3))
 		return -EINVAL;
 	rc = resolve_allocators();
 	if (rc)
 		return rc;
 	image_start = tosya_lookup_raw("_text");
 	image_end = tosya_lookup_raw("_end");
-	if (!image_start || image_end <= image_start || target < image_start ||
-	    target >= image_end || image_end > ULONG_MAX - 2 * PAGE_SIZE)
+	if (!image_start || image_end <= image_start ||
+	    min_site < image_start || max_site >= image_end ||
+	    image_end > ULONG_MAX - 2 * PAGE_SIZE)
 		return -ENOEXEC;
-	if (target < TOSYA_BRANCH_REACH ||
-	    target > ULONG_MAX - TOSYA_BRANCH_REACH)
+	if (max_site < TOSYA_BRANCH_REACH ||
+	    min_site > ULONG_MAX - TOSYA_BRANCH_REACH)
 		return -ERANGE;
 
-	/* Leave a complete page of distance slack on each side. Both the entry
-	 * and a return branch anywhere in this page then fit signed imm26. */
-	start = ALIGN(target - TOSYA_BRANCH_REACH + PAGE_SIZE, PAGE_SIZE);
-	end = (target + TOSYA_BRANCH_REACH - PAGE_SIZE) & PAGE_MASK;
+	/*
+	 * Constrain the island page to the intersection of the +/-128 MiB BL
+	 * windows for all call sites in [min_site, max_site], with a full page
+	 * of slack on each side so any veneer offset in the page fits signed
+	 * imm26 from both endpoints.
+	 */
+	start = ALIGN(max_site - TOSYA_BRANCH_REACH + PAGE_SIZE, PAGE_SIZE);
+	end = (min_site + TOSYA_BRANCH_REACH - PAGE_SIZE) & PAGE_MASK;
+	if (start >= end || end - start < 2 * PAGE_SIZE)
+		return -ERANGE;
 	image_start &= PAGE_MASK;
 	image_end = PAGE_ALIGN(image_end) + PAGE_SIZE;
 

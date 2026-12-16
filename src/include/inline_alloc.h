@@ -14,7 +14,7 @@ struct tosya_inline_region {
 };
 
 int tosya_inline_alloc(struct tosya_inline_region *region,
-		       unsigned long target);
+		       unsigned long min_site, unsigned long max_site);
 int tosya_inline_seal(struct tosya_inline_region *region);
 void tosya_inline_free(struct tosya_inline_region *region);
 

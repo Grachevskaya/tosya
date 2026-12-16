@@ -105,6 +105,8 @@ struct callsite_scan_state {
 	u32 *chunk;
 	bool need_veneer[TOSYA_CALLSITE_MAX_HOOKS];
 	bool any_veneer;
+	unsigned long veneer_min;
+	unsigned long veneer_max;
 };
 
 static int scan_range(unsigned long start, unsigned long end,
@@ -155,6 +157,11 @@ static int scan_range(unsigned long start, unsigned long end,
 						 hooks[k].hook) == 0) {
 					st->need_veneer[k] = true;
 					st->any_veneer = true;
+					if (!st->veneer_min ||
+					    site < st->veneer_min)
+						st->veneer_min = site;
+					if (site > st->veneer_max)
+						st->veneer_max = site;
 				}
 				break;
 			}
@@ -207,20 +214,35 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		if (!hooks[k].orig || !hooks[k].callers)
 			continue;
 		for (c = hooks[k].callers; *c; c++) {
+			char cold[128];
 			unsigned long addr = 0, size = 0;
+			int n;
 
 			if (!tosya_symbol_range(*c, &addr, &size)) {
 				pr_warn("tosya: callsite %s: caller %s not found\n",
 					hooks[k].name, *c);
-				continue;
+			} else {
+				if (size > 32768UL)
+					size = 32768UL;
+				size &= ~3UL;
+				rc = scan_range(addr, addr + size, hooks, count,
+						1u << k, &st);
+				if (rc)
+					goto out;
 			}
-			if (size > 16384UL)
-				size = 16384UL;
-			size &= ~3UL;
-			rc = scan_range(addr, addr + size, hooks, count,
-					1u << k, &st);
-			if (rc)
-				goto out;
+			if (strstr(*c, ".cold"))
+				continue;
+			n = snprintf(cold, sizeof(cold), "%s.cold", *c);
+			if (n > 0 && (size_t)n < sizeof(cold) &&
+			    tosya_symbol_range(cold, &addr, &size)) {
+				if (size > 32768UL)
+					size = 32768UL;
+				size &= ~3UL;
+				rc = scan_range(addr, addr + size, hooks, count,
+						1u << k, &st);
+				if (rc)
+					goto out;
+			}
 		}
 	}
 
@@ -240,11 +262,10 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 	}
 
 	if (st.any_veneer) {
-		const unsigned long mid =
-			(text_start + ((text_end - text_start) >> 1)) & ~3UL;
 		size_t slot = 0;
 
-		rc = tosya_inline_alloc(&g_island, mid);
+		rc = tosya_inline_alloc(&g_island, st.veneer_min,
+					st.veneer_max);
 		if (rc) {
 			pr_err("tosya: callsite near island alloc failed (%d)\n",
 			       rc);
@@ -291,8 +312,9 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 		if (!repl && veneer_va[k_idx])
 			repl = arm64_branch(ARM64_BL, site, veneer_va[k_idx]);
 		if (!repl) {
-			pr_err("tosya: callsite %s at %#lx out of BL range\n",
-			       hooks[k_idx].name, site);
+			pr_err("tosya: callsite %s at %#lx out of BL range (hook=%#lx island=%#lx)\n",
+			       hooks[k_idx].name, site, hooks[k_idx].hook,
+			       veneer_va[k_idx]);
 			rc = -ERANGE;
 			goto err_island;
 		}

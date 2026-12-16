@@ -47,10 +47,49 @@ static noinline unsigned long __nocfi lookup_name(const char *name)
 
 struct find_ctx {
 	const char *name;
+	size_t name_len;
 	unsigned long addr;
 	unsigned long next;
+	unsigned long lto_addr;
+	unsigned long lto_next;
 	bool prefer_cfi;
+	bool allow_lto;
+	bool lto_ambiguous;
 };
+
+static bool is_llvm_lto_suffix(const char *p, const char *tail)
+{
+	if (strncmp(p, ".llvm.", 6) != 0)
+		return false;
+	p += 6;
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9')
+		p++;
+	return tail ? strcmp(p, tail) == 0 : *p == '\0';
+}
+
+static bool is_llvm_lto_alias(const char *sym, const char *base,
+			      size_t base_len)
+{
+	static const char cold[] = ".cold";
+	const size_t cold_len = sizeof(cold) - 1u;
+
+	if (!sym || !base || base_len == 0)
+		return false;
+	if (strncmp(sym, base, base_len) == 0 &&
+	    is_llvm_lto_suffix(sym + base_len, NULL))
+		return true;
+	if (base_len > cold_len &&
+	    strcmp(base + base_len - cold_len, cold) == 0) {
+		const size_t stem_len = base_len - cold_len;
+
+		if (strncmp(sym, base, stem_len) == 0 &&
+		    is_llvm_lto_suffix(sym + stem_len, cold))
+			return true;
+	}
+	return false;
+}
 
 static int find_symbol_cb(void *data, const char *name, unsigned long addr)
 {
@@ -58,11 +97,15 @@ static int find_symbol_cb(void *data, const char *name, unsigned long addr)
 
 	if (ctx->addr && addr > ctx->addr && (!ctx->next || addr < ctx->next))
 		ctx->next = addr;
+	if (ctx->lto_addr && addr > ctx->lto_addr &&
+	    (!ctx->lto_next || addr < ctx->lto_next))
+		ctx->lto_next = addr;
+
 	if (!ctx->addr && name && strcmp(name, ctx->name) == 0)
 		ctx->addr = addr;
 #if !TOSYA_USE_KCFI
 	if (ctx->prefer_cfi) {
-		const size_t len = ctx->name ? strlen(ctx->name) : 0;
+		const size_t len = ctx->name_len;
 		const char *suffix = ".cfi_jt";
 
 		if (name && len && strncmp(name, ctx->name, len) == 0 &&
@@ -72,6 +115,15 @@ static int find_symbol_cb(void *data, const char *name, unsigned long addr)
 		}
 	}
 #endif
+	if (ctx->allow_lto && !ctx->addr &&
+	    is_llvm_lto_alias(name, ctx->name, ctx->name_len)) {
+		if (!ctx->lto_addr) {
+			ctx->lto_addr = addr;
+			ctx->lto_next = 0;
+		} else if (addr != ctx->lto_addr) {
+			ctx->lto_ambiguous = true;
+		}
+	}
 	return 0;
 }
 
@@ -86,12 +138,17 @@ static int find_symbol_cb_mod(void *data, const char *name, struct module *mod,
 #endif
 
 static noinline void __nocfi find_symbol(const char *name, struct find_ctx *ctx,
-					 bool prefer_cfi)
+					 bool prefer_cfi, bool allow_lto)
 {
 	ctx->name = name;
+	ctx->name_len = name ? strlen(name) : 0;
 	ctx->addr = 0;
 	ctx->next = 0;
+	ctx->lto_addr = 0;
+	ctx->lto_next = 0;
 	ctx->prefer_cfi = prefer_cfi;
+	ctx->allow_lto = allow_lto;
+	ctx->lto_ambiguous = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 	{
 		int (*walk)(int (*)(void *, const char *, unsigned long),
@@ -112,6 +169,10 @@ static noinline void __nocfi find_symbol(const char *name, struct find_ctx *ctx,
 			walk(find_symbol_cb_mod, ctx);
 	}
 #endif
+	if (!ctx->addr && ctx->lto_addr && !ctx->lto_ambiguous) {
+		ctx->addr = ctx->lto_addr;
+		ctx->next = ctx->lto_next;
+	}
 }
 
 unsigned long tosya_sym(const char *name)
@@ -136,7 +197,7 @@ unsigned long tosya_sym(const char *name)
 	{
 		struct find_ctx ctx;
 
-		find_symbol(name, &ctx, true);
+		find_symbol(name, &ctx, true, true);
 		return ctx.addr;
 	}
 }
@@ -151,7 +212,7 @@ unsigned long tosya_lookup_raw(const char *name)
 	{
 		struct find_ctx ctx;
 
-		find_symbol(name, &ctx, false);
+		find_symbol(name, &ctx, false, true);
 		return ctx.addr;
 	}
 }
@@ -161,7 +222,7 @@ bool tosya_symbol_range(const char *name, unsigned long *addr,
 {
 	struct find_ctx ctx;
 
-	find_symbol(name, &ctx, false);
+	find_symbol(name, &ctx, false, true);
 	if (!ctx.addr || ctx.next <= ctx.addr)
 		return false;
 	*addr = ctx.addr;
