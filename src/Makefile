@@ -40,9 +40,9 @@ KBUILD_ARGS := M=$(MDIR)
 endif
 
 obj-m += tosya.o
-tosya-objs := main.o patch.o callsite.o inline_alloc.o status.o tag.o hooks.o \
-	hooks_asm.o inode_index.o inode_hook.o dir_mask.o dir_index.o \
-	dir_guard.o dir_hook.o policy.o policy_build.o netlink.o
+tosya-objs := main.o patch.o callsite.o a64_scan.o inline_alloc.o status.o \
+	tag.o hooks.o hooks_asm.o inode_index.o inode_hook.o dir_mask.o \
+	dir_index.o dir_guard.o dir_hook.o policy.o policy_build.o netlink.o
 
 $(obj)/hooks_asm.o: $(obj)/kmi_offsets.h
 
