@@ -21,7 +21,17 @@ static struct kaux_status g_status = {
 };
 void tosya_status_get(struct kaux_status *out)
 {
+	const unsigned int names = tosya_dir_name_count();
+	u32 guards = 0u, dormant = 0u;
+
+	tosya_dir_guard_counts(&guards, &dormant);
 	*out = g_status;
+	out->hidden_names = names;
+	out->hidden_guards = guards;
+	if (guards != 0u || dormant != 0u)
+		out->flags |= KAUX_F_HIDDEN;
+	else
+		out->flags &= ~KAUX_F_HIDDEN;
 	/* The reader checks these before it believes anything else, so they are set
 	 * here and not left to whoever filled the rest in. */
 	out->magic = KAUX_STATUS_MAGIC;
