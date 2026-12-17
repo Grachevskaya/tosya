@@ -390,11 +390,13 @@ SYM_FUNC_START(tosya_evict_asm)
 	adrp	x10, g_dir_pool
 	add	x10, x10, :lo12:g_dir_pool
 	sub	x9, x9, x10
-	adrp	x11, tosya_fast
-	add	x11, x11, :lo12:tosya_fast
-	ldr	x11, [x11, #OFF_FAST_DIR_POOL_BYTES]
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
+	ldr	x11, [x16, #OFF_FAST_DIR_POOL_BYTES]
 	cmp	x9, x11
 	b.lo	.Lev_slow
+	ldr	x16, [x16, #OFF_ORIG(HOOK_EVICT)]
+	br	x16
 .Lev_orig:
 	adrp	x16, tosya_fast
 	add	x16, x16, :lo12:tosya_fast
@@ -415,10 +417,8 @@ SYM_FUNC_START(tosya_unlock_inode_asm)
 	cbz	x0, .Lui_orig
 	ldrh	w9, [x0, #OFF_INODE_IMODE]
 	and	w9, w9, #0xf000			// S_IFMT
-	cmp	w9, #0x4000			// S_IFDIR
-	b.eq	.Lui_check_dir
-	cmp	w9, #0x8000			// S_IFREG
-	b.ne	.Lui_orig
+	cmp	w9, #0x8000			// S_IFREG (common case)
+	b.ne	.Lui_not_reg
 	adrp	x10, g_shadow_dev_n
 	ldr	w11, [x10, :lo12:g_shadow_dev_n]
 	cbz	w11, .Lui_orig
@@ -435,7 +435,9 @@ SYM_FUNC_START(tosya_unlock_inode_asm)
 	subs	w11, w11, #1
 	b.ne	.Lui_loop
 	b	.Lui_orig
-.Lui_check_dir:
+.Lui_not_reg:
+	cmp	w9, #0x4000			// S_IFDIR
+	b.ne	.Lui_orig
 	adrp	x10, g_dir_dormant_n
 	ldr	w11, [x10, :lo12:g_dir_dormant_n]
 	cbnz	w11, .Lui_slow
