@@ -239,18 +239,18 @@ static inline u64 dir_mid_fold(const u8 *name, u32 len, u64 seed)
 	if (len <= 16u)
 		return 0ull;
 	for (pos = 8u; pos + 8u <= len - 8u; pos += 8u) {
-		u64 w = 0;
+		u64 w;
 
 		memcpy(&w, name + pos, sizeof(w));
-		acc = dir_mix64(acc ^ w);
+		acc = (acc ^ w) * 0x9e3779b97f4a7c15ull;
+		acc ^= acc >> 31;
 	}
 	if (pos < len - 8u) {
-		u64 w = 0;
-		u32 i;
+		u64 w;
 
-		for (i = 0u; pos + i < len - 8u; i++)
-			w |= (u64)name[pos + i] << (i * 8u);
-		acc = dir_mix64(acc ^ w);
+		memcpy(&w, name + len - 16u, sizeof(w));
+		acc = (acc ^ w) * 0xbf58476d1ce4e5b9ull;
+		acc ^= acc >> 31;
 	}
 	return acc;
 }
@@ -260,12 +260,12 @@ static inline u64 dir_fp_make(u64 key0, u64 key1, u64 ph_a, u32 grp, u32 hash,
 			      u32 len, u64 head8, u64 tail8, u64 mid)
 {
 	const u64 hl = ((u64)len << 32) | hash;
-	const u64 a_in = key0 ^ hl ^ head8 ^ ((u64)(grp + 1u) * ph_a) ^ mid;
-	const u64 b_in = key1 ^ tail8 ^ ((u64)hash * 0xbf58476d1ce4e5b9ull) ^
-			 (ph_a ^ ((u64)(grp + 1u) << 32)) ^
-			 ((mid << 13) | (mid >> 51));
-	const u64 a = dir_mix64(a_in) | 1ull;
-	const u64 b = dir_mix64(b_in) | 1ull;
+	const u64 a = ((key0 ^ 0x9e3779b97f4a7c15ull) ^ hl ^ head8 ^
+		       ((u64)(grp + 1u) * ph_a) ^ mid) |
+		      1ull;
+	const u64 b = ((key1 ^ ph_a) ^ tail8 ^ ((head8 << 1) | (head8 >> 63)) ^
+		       (hl >> 32) ^ ((mid << 13) | (mid >> 51))) |
+		      1ull;
 	const unsigned __int128 prod =
 		(unsigned __int128)a * (unsigned __int128)b;
 	const u64 fp = (u64)prod ^ (u64)(prod >> 64);
