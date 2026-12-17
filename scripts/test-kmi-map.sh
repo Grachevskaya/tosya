@@ -7,7 +7,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-installer=${KMI_INSTALLER:-../asya/zygote/src/main/assets/customize.d/30-select-kmi.sh}
+installer=${KMI_INSTALLER:-module/customize.sh}
 [ -r "$installer" ] || { echo "Missing KMI installer: $installer (set KMI_INSTALLER)" >&2; exit 1; }
 mkdir -p build
 export TMPDIR="$PWD/build"

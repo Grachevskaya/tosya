@@ -1,0 +1,6 @@
+id=tosya
+name=Tosya
+version=v0.9.0
+versionCode=900
+author=Kodatemitsuru / Anatdx
+description=Kernel-side UID and data-directory hiding module with HMA/HMA-OSS Netlink v9 sync daemon.
