@@ -507,9 +507,9 @@ tosya_dir_lookup_fast(void *nd, void *a1, void *a2, struct dir_guard *g,
 }
 
 /*
- * Guarded __d_lookup_rcu() slow path when lookup_fast() is inlined: copies
- * candidate or synthetic mask bytes into a stack-local qstr symmetrically
- * under RCU without touching nameidata or sleeping.
+ * Guarded __d_lookup_rcu() slow path when lookup_fast() is inlined: __d_lookup_rcu
+ * never sleeps, so keeping RCU across orig_fn pins any mask pool pointer with zero
+ * stack copy while remaining symmetric across hit and miss.
  */
 noinline struct dentry *__nocfi tosya_dir_d_lookup_rcu(
 	const struct dentry *parent, const struct qstr *name,
@@ -517,11 +517,10 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup_rcu(
 	struct dentry *(*orig_fn)(const struct dentry *, const struct qstr *,
 				  unsigned int *))
 {
-	u8 mask_buf[TOSYA_NAME_MAX + 1];
 	struct qstr masked;
 	const u8 *mask_bytes;
 	u32 mask_hash;
-	bool can_buf;
+	struct dentry *d;
 
 	if (parent == NULL || name == NULL || name->name == NULL ||
 	    name->len > TOSYA_NAME_MAX)
@@ -533,37 +532,29 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup_rcu(
 	mask_hash = masked.hash;
 	(void)dir_walk_guarded(g, parent, app, &masked, &mask_bytes,
 			       &mask_hash);
-	can_buf = mask_bytes != NULL;
-	if (likely(can_buf)) {
-		memcpy(mask_buf, mask_bytes, masked.len);
-		mask_buf[masked.len] = '\0';
+	if (likely(mask_bytes != NULL)) {
+		masked.name = mask_bytes;
+		masked.hash = mask_hash;
 	}
+	d = orig_fn(parent, &masked, seqp);
 	rcu_read_unlock();
-
-	if (unlikely(!can_buf))
-		return orig_fn(parent, name, seqp);
-
-	masked.name = mask_buf;
-	masked.hash = mask_hash;
-	return orig_fn(parent, &masked, seqp);
+	return d;
 }
 
 /*
- * Guarded d_lookup() slow path: copies candidate name or mask bytes into a
- * stack-local qstr symmetrically under RCU (never sleeps or acquires locks).
- * Intentionally avoids short-circuiting mask syntax so 5.10/5.15 Full-LTO
- * REF-walks execute identical work for hidden and absent names.
+ * Guarded d_lookup() slow path: __d_lookup never sleeps (only takes RCU and
+ * d_lock internally), so keeping RCU across orig_fn pins any mask pointer with
+ * zero stack copy while keeping hidden and absent paths symmetric.
  */
 noinline struct dentry *__nocfi tosya_dir_d_lookup(
 	const struct dentry *parent, const struct qstr *name,
 	struct dir_guard *g, u32 app,
 	struct dentry *(*orig_fn)(const struct dentry *, const struct qstr *))
 {
-	u8 mask_buf[TOSYA_NAME_MAX + 1];
 	struct qstr masked;
 	const u8 *mask_bytes;
 	u32 mask_hash;
-	bool can_buf;
+	struct dentry *d;
 
 	if (parent == NULL || name == NULL || name->name == NULL ||
 	    name->len > TOSYA_NAME_MAX)
@@ -575,19 +566,13 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup(
 	mask_hash = masked.hash;
 	(void)dir_walk_guarded(g, parent, app, &masked, &mask_bytes,
 			       &mask_hash);
-	can_buf = mask_bytes != NULL;
-	if (likely(can_buf)) {
-		memcpy(mask_buf, mask_bytes, masked.len);
-		mask_buf[masked.len] = '\0';
+	if (likely(mask_bytes != NULL)) {
+		masked.name = mask_bytes;
+		masked.hash = mask_hash;
 	}
+	d = orig_fn(parent, &masked);
 	rcu_read_unlock();
-
-	if (unlikely(!can_buf))
-		return orig_fn(parent, name);
-
-	masked.name = mask_buf;
-	masked.hash = mask_hash;
-	return orig_fn(parent, &masked);
+	return d;
 }
 
 /*
