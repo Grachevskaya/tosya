@@ -227,13 +227,23 @@ static inline u64 dir_mix64(u64 x)
 	return x ^ (x >> 31);
 }
 
+/* 128-bit multiply-fold (wyhash wymix): full 64-bit bidirectional avalanche. */
+static inline u64 dir_mum(u64 a, u64 b)
+{
+	const unsigned __int128 p = (unsigned __int128)a * (unsigned __int128)b;
+
+	return (u64)p ^ (u64)(p >> 64);
+}
+
 /*
  * Fixed-trip fold over middle bytes [8, len - 8) when len > 16.
  * Iteration count depends strictly on @len, independent of name contents.
  */
 static inline u64 dir_mid_fold(const u8 *name, u32 len, u64 seed)
 {
-	u64 acc = seed ^ ((u64)len * 0x9e3779b97f4a7c15ull);
+	const u64 k0 = seed ^ 0x9e3779b97f4a7c15ull;
+	const u64 k1 = seed ^ 0xbf58476d1ce4e5b9ull;
+	u64 acc = dir_mum(k0, (u64)len ^ k1);
 	u32 pos;
 
 	if (len <= 16u)
@@ -242,33 +252,33 @@ static inline u64 dir_mid_fold(const u8 *name, u32 len, u64 seed)
 		u64 w;
 
 		memcpy(&w, name + pos, sizeof(w));
-		acc = (acc ^ w) * 0x9e3779b97f4a7c15ull;
-		acc ^= acc >> 31;
+		acc = dir_mum(acc ^ w, k0);
 	}
 	if (pos < len - 8u) {
 		u64 w;
 
 		memcpy(&w, name + len - 16u, sizeof(w));
-		acc = (acc ^ w) * 0xbf58476d1ce4e5b9ull;
-		acc ^= acc >> 31;
+		acc = dir_mum(acc ^ w, k1);
 	}
 	return acc;
 }
 
-// Fold (token, seed, grp, VFS hash, len, head8, tail8, mid) into a non-zero 64-bit fingerprint.
+/*
+ * Two-stage keyed 128-bit multiply-fold (wyhash construction) over
+ * (token, seed, grp, VFS hash, len, head8, tail8, mid) into a non-zero 64-bit
+ * fingerprint. Separate (head8, tail8) and (hl, mid) lanes prevent linear
+ * cancellation and execute in parallel on out-of-order ARM64 cores.
+ */
 static inline u64 dir_fp_make(u64 key0, u64 key1, u64 ph_a, u32 grp, u32 hash,
 			      u32 len, u64 head8, u64 tail8, u64 mid)
 {
 	const u64 hl = ((u64)len << 32) | hash;
-	const u64 g = (u64)(grp + 1u) * ph_a;
-	const u64 a = (key0 ^ 0x9e3779b97f4a7c15ull) ^ hl ^ head8 ^
-		      ((tail8 << 17) | (tail8 >> 47)) ^ g ^ mid;
-	const u64 b = (key1 ^ ph_a) ^ tail8 ^ ((head8 << 1) | (head8 >> 63)) ^
-		      ((hl << 32) | (hl >> 32)) ^ ((g << 29) | (g >> 35)) ^
-		      ((mid << 13) | (mid >> 51));
-	const unsigned __int128 prod =
-		(unsigned __int128)a * (unsigned __int128)b;
-	const u64 fp = (u64)prod ^ (u64)(prod >> 64);
+	const u64 s0 = (key0 ^ 0x9e3779b97f4a7c15ull) ^
+		       ((u64)(grp + 1u) * ph_a);
+	const u64 s1 = (key1 ^ 0xbf58476d1ce4e5b9ull) ^ ph_a;
+	const u64 a = dir_mum(head8 ^ s0, tail8 ^ s1);
+	const u64 b = dir_mum(hl ^ s1, mid ^ s0);
+	const u64 fp = dir_mum(a ^ s0, b ^ s1);
 
 	return fp != 0ull ? fp : 1ull;
 }
