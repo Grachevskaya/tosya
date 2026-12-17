@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * dir_guard.c - VFS i_op guards, RCU stack-buffered lookup_fast/d_lookup handlers,
+ * dir_guard.c - VFS i_op guards, RCU-pinned / stack-buffered lookup handlers,
  * no-pin parent lifecycle (evict / unlock_new_inode), and staging/publication.
  */
 #include <linux/dcache.h>
@@ -542,9 +542,10 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup_rcu(
 }
 
 /*
- * Guarded d_lookup() slow path: __d_lookup never sleeps (only takes RCU and
- * d_lock internally), so keeping RCU across orig_fn pins any mask pointer with
- * zero stack copy while keeping hidden and absent paths symmetric.
+ * Guarded d_lookup() / __d_lookup() slow path: neither target sleeps or escapes
+ * @name->name (d_lookup wraps __d_lookup in a rename_lock seqlock loop, and
+ * __d_lookup takes only RCU and d_lock), so keeping RCU across orig_fn pins any
+ * mask pool pointer with zero stack copy while keeping hit/miss paths symmetric.
  */
 noinline struct dentry *__nocfi tosya_dir_d_lookup(
 	const struct dentry *parent, const struct qstr *name,

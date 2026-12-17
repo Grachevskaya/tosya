@@ -6,7 +6,7 @@
  * The directory guard is split across four units:
  *   dir_mask.c   name hashing, synthetic mask generation, and mask pool
  *   dir_index.c  per-parent single-cacheline 3-way perfect hash index
- *   dir_guard.c  VFS i_op guards, RCU stack-buffered walk masking, staging
+ *   dir_guard.c  VFS i_op guards, RCU-pinned / stack-buffered walk masking, staging
  *   dir_hook.c   path registration, /data/user* scanning, and public API
  *
  * The lookup_fast(), d_lookup(), and d_alloc_parallel() callsite BL hooks mask

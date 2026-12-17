@@ -293,8 +293,10 @@ static bool tosya_tag_pending(void)
 	return __atomic_load_n(&g_test_pending, __ATOMIC_RELAXED);
 }
 
-static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
-				     0x44444444u };
+static const u32 g_default_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
+					0x44444444u };
+static u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
+			       0x44444444u };
 void tosya_token_get(u32 out[4]);
 
 static int g_d_add_calls;
@@ -1104,6 +1106,9 @@ static void scenario_wide_key(void)
 	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head, tail,
 			       mid) == ent,
 	      "all fingerprint inputs select the entry");
+	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent] ^ 1u, len, head,
+			       tail, mid) == DIR_HIT_NONE,
+	      "the same len, head8 and tail8 but flipped hash LSB is not the entry");
 	CHECK(dir_index_hidden(ix, 123, ix->name_hash[ent], len, head ^ 1u,
 			       tail, mid) == DIR_HIT_NONE,
 	      "the same hash, len and tail8 but another head8 is not the entry");
@@ -1507,6 +1512,7 @@ static void scenario_pair_reach(void)
 				bk = &ix->bucket[pos];
 				for (k = 0; k < DIR_BUCKET_WAYS; k++) {
 					if (bk->fp[k] == fp &&
+					    (u32)bk->mask_len[k] == len &&
 					    ix->bucket_ent[pos * DIR_BUCKET_WAYS +
 							   k] == ent + 1u &&
 					    bk->mask_ptr[k] ==
@@ -1717,7 +1723,31 @@ static void scenario_boundaries(void)
 		CHECK(tosya_dir_walk_last(&g_pdent[PARENT], &last, &mb, &mh) ==
 			      0,
 		      "len 0 reads no bytes and matches nothing");
+		CHECK(dir_mid_fold(guard, TOSYA_NAME_MAX + 1u,
+				   0x123456789abcdef0ull) == 0ull &&
+			      dir_mid_fold(guard, 4095u,
+					   0x123456789abcdef0ull) == 0ull &&
+			      dir_mid_fold(guard, 0xffffffffu,
+					   0x123456789abcdef0ull) == 0ull,
+		      "len > TOSYA_NAME_MAX short-circuits dir_mid_fold without reading name");
 		munmap(guard, (size_t)page);
+	}
+	{
+		u8 overlong[300];
+		struct qstr last;
+		const u8 *mb = overlong;
+		u32 mh;
+
+		memset(overlong, 'a', sizeof(overlong));
+		last.name = overlong;
+		last.len = (u32)sizeof(overlong);
+		last.hash = vfs_hash_at(PARENT, (const u8 *)"com.hidden.one",
+					(u32)strlen("com.hidden.one"));
+		mh = last.hash;
+		g_test_app = 124;
+		CHECK(!tosya_dir_walk_last(&g_pdent[PARENT], &last, &mb, &mh) &&
+			      mb == overlong && mh == last.hash,
+		      "overlong walk component misses cleanly without altering caller qstr");
 	}
 }
 
@@ -2458,6 +2488,268 @@ static void scenario_leak_device(void)
 	      "device-shaped teardown frees all allocations");
 }
 
+static void set_token_pair(u64 k0, u64 k1)
+{
+	g_test_token[0] = (u32)(k0 >> 32);
+	g_test_token[1] = (u32)k0;
+	g_test_token[2] = (u32)(k1 >> 32);
+	g_test_token[3] = (u32)k1;
+}
+
+static void scenario_degenerate_tokens(void)
+{
+	static const struct {
+		const char *shorter;
+		const char *longer;
+	} edge_pairs[] = {
+		{ "com.foo.foo", "com.foo.foo.foo" },
+		{ "com.ab.ab.ab", "com.ab.ab.ab.ab" },
+		{ "com.test", "com.testcom.test" },
+	};
+	static const u64 deg_tokens[][2] = {
+		{ 0ull, 0ull },
+		{ 0x123456789abcdef0ull,
+		  0x123456789abcdef0ull ^ 0x9e3779b97f4a7c15ull },
+		{ 0x123456789abcdef0ull,
+		  0x123456789abcdef0ull ^ 0xbf58476d1ce4e5b9ull },
+		{ 0x9e3779b97f4a7c15ull ^ 0xbf58476d1ce4e5b9ull,
+		  0xbf58476d1ce4e5b9ull ^ 0x9e3779b97f4a7c15ull },
+	};
+	size_t pi, ti;
+
+	setup_parents();
+	CHECK(register_all() == 0, "parents registered");
+
+	/*
+	 * 1. Kernel boot / QEMU zero-token state: single-group (grp == 0) and
+	 * wildcard rules must distinguish names of different lengths that share
+	 * (head8, tail8), without embedding NUL bytes or leaking mask tails.
+	 */
+	set_token_pair(0ull, 0ull);
+	for (pi = 0; pi < sizeof(edge_pairs) / sizeof(edge_pairs[0]); pi++) {
+		const char *s = edge_pairs[pi].shorter;
+		const char *l = edge_pairs[pi].longer;
+		const u32 slen = (u32)strlen(s);
+		const u32 llen = (u32)strlen(l);
+		const u32 callers[2] = { 123u, TOSYA_APP_SPAN };
+		size_t ci;
+
+		for (ci = 0; ci < 2u; ci++) {
+			struct walkres ws, wl;
+			const struct dir_index *ix;
+			u32 shash;
+
+			reset_all();
+			stage(callers[ci], s);
+			CHECK(apply() == 0,
+			      "short-name zero-token set applied");
+			fs_add((const u8 *)s, slen);
+			fs_add((const u8 *)l, llen);
+			ws = walk(s, 123u, 0);
+			wl = walk(l, 123u, 0);
+			CHECK(ws.hit == 1 && ws.rc == -ENOENT,
+			      "zero-token short hidden name stays hidden");
+			CHECK(wl.hit == 0 && wl.rc == 0 && wl.mask == NULL &&
+				      memcmp(wl.asked, l, llen) == 0,
+			      "zero-token longer twin stays visible with intact qstr");
+
+			ix = g_dir_pool[0].idx;
+			CHECK(ix != NULL, "zero-token parent has an index");
+			shash = vfs_hash_at(PARENT, (const u8 *)s, slen);
+			if (ix != NULL) {
+				CHECK(dir_index_hidden(
+					      ix, 123u, shash ^ 1u, slen,
+					      dir_head8((const u8 *)s, slen),
+					      slen > 8u ?
+						      dir_tail8((const u8 *)s,
+								slen) :
+						      dir_head8((const u8 *)s,
+								slen),
+					      0ull) == DIR_HIT_NONE,
+				      "zero-token index still depends on VFS hash LSB");
+				CHECK(dir_index_hidden(
+					      ix, 123u, shash, slen,
+					      dir_head8((const u8 *)s, slen),
+					      (slen > 8u ?
+						       dir_tail8((const u8 *)s,
+								 slen) :
+						       dir_head8((const u8 *)s,
+								 slen)) ^
+						      1ull,
+					      0ull) == DIR_HIT_NONE,
+				      "zero-token index still depends on tail8 LSB");
+			}
+			if (callers[ci] == TOSYA_APP_SPAN) {
+				struct qstr qs, ql;
+				const u8 *mb;
+				u32 mh;
+
+				g_test_app = 0u;
+				g_test_pending = true;
+				qs.name = (const u8 *)s;
+				qs.len = slen;
+				qs.hash = shash;
+				mb = qs.name;
+				mh = qs.hash;
+				CHECK(tosya_dir_walk_last(&g_pdent[PARENT], &qs,
+							  &mb, &mh) &&
+					      mb != qs.name &&
+					      mb[slen] == '\0' &&
+					      dir_name_is_mask_syntax(mb, slen),
+				      "zero-token wildcard hides short name from pending isolated task");
+				ql.name = (const u8 *)l;
+				ql.len = llen;
+				ql.hash = vfs_hash_at(PARENT, (const u8 *)l,
+						      llen);
+				mb = ql.name;
+				mh = ql.hash;
+				CHECK(!tosya_dir_walk_last(&g_pdent[PARENT],
+							   &ql, &mb, &mh) &&
+					      mb == ql.name && mh == ql.hash,
+				      "zero-token wildcard keeps longer twin visible for pending isolated task");
+				g_test_pending = false;
+			}
+
+			reset_all();
+			stage(callers[ci], l);
+			CHECK(apply() == 0, "long-name zero-token set applied");
+			fs_add((const u8 *)s, slen);
+			fs_add((const u8 *)l, llen);
+			ws = walk(s, 123u, 0);
+			wl = walk(l, 123u, 0);
+			CHECK(wl.hit == 1 && wl.rc == -ENOENT,
+			      "zero-token long hidden name stays hidden");
+			CHECK(ws.hit == 0 && ws.rc == 0 && ws.mask == NULL &&
+				      memcmp(ws.asked, s, slen) == 0,
+			      "zero-token shorter twin stays visible");
+		}
+	}
+
+	/*
+	 * 2. Degenerate tokens targeting seed constants and middle-word folding
+	 * across aligned (24, 32) and overlapped-tail (29) lengths, including
+	 * high-bit differential pairs.
+	 */
+	for (ti = 0; ti < sizeof(deg_tokens) / sizeof(deg_tokens[0]); ti++) {
+		static const char *const hnames[] = {
+			"com.hidden.one",
+			"com.example.aaaaaaa.pkg1",
+			"com.example.aaaaaaaaaaaa.pkg1",
+			"com.example.longpkgname.abcdefgh",
+		};
+		static const char *const vnames[] = {
+			"com.hidden.onf",
+			"com.example.zzzzzzz.pkg1",
+			"com.example.zzzzzzzzzzzz.pkg1",
+			"com.example.longZkgname.abcdefgh",
+		};
+		u8 diff32[33];
+		struct walkres w;
+		size_t ni;
+
+		set_token_pair(deg_tokens[ti][0], deg_tokens[ti][1]);
+		reset_all();
+		for (ni = 0; ni < sizeof(hnames) / sizeof(hnames[0]); ni++) {
+			const u32 hlen = (u32)strlen(hnames[ni]);
+
+			stage(123u, hnames[ni]);
+			fs_add((const u8 *)hnames[ni], hlen);
+			fs_add((const u8 *)vnames[ni], hlen);
+		}
+		memcpy(diff32, hnames[3], 33u);
+		diff32[15] ^= 0x80u;
+		diff32[23] ^= 0x80u;
+		diff32[20] ^= 0x01u;
+		fs_add(diff32, 32u);
+		CHECK(apply() == 0, "degenerate-token set applied");
+
+		for (ni = 0; ni < sizeof(hnames) / sizeof(hnames[0]); ni++) {
+			w = walk(hnames[ni], 123u, 0);
+			CHECK(w.hit == 1 && w.rc == -ENOENT,
+			      "degenerate-token hidden entry stays hidden");
+			w = walk(vnames[ni], 123u, 0);
+			CHECK(w.hit == 0 && w.rc == 0,
+			      "degenerate-token middle/tail mutation stays visible");
+		}
+		w = walk_at(PARENT, diff32, 32u, 123u, 0);
+		CHECK(w.hit == 0 && w.rc == 0,
+		      "bit-63/bit-32 middle-word differential does not collide");
+	}
+
+	/*
+	 * 3. Direct bucket mask_len guard: even if an occupied slot carried an
+	 * identical 64-bit fp for another length, lookup rejects the mismatch.
+	 */
+	memcpy(g_test_token, g_default_token, sizeof(g_test_token));
+	reset_all();
+	stage(123u, "com.foo.foo");
+	CHECK(apply() == 0, "bucket length-guard set applied");
+	{
+		struct dir_index *ix = g_dir_pool[0].idx;
+
+		CHECK(ix != NULL, "bucket length-guard parent has an index");
+		if (ix != NULL) {
+			const u8 *q = (const u8 *)"com.foo.foo.foo";
+			const u32 qlen = 15u;
+			const u32 qhash = vfs_hash_at(PARENT, q, qlen);
+			const u64 qhead = dir_head8(q, qlen);
+			const u64 qtail = dir_tail8(q, qlen);
+			const u16 grp = ix->group[123];
+			const u64 qfp = dir_fp_make(ix->key0, ix->key1,
+						    ix->ph_a, grp, qhash, qlen,
+						    qhead, qtail, 0ull);
+			const u32 pos = dir_bucket_pos(ix, qfp);
+			struct dir_bucket *bk = &ix->bucket[pos];
+			u32 free_way = DIR_BUCKET_WAYS;
+			u32 k;
+
+			for (k = 0; k < DIR_BUCKET_WAYS; k++) {
+				if (bk->fp[k] == 0ull) {
+					free_way = k;
+					break;
+				}
+			}
+			CHECK(free_way < DIR_BUCKET_WAYS,
+			      "target bucket has an empty way for synthetic collision");
+			if (free_way < DIR_BUCKET_WAYS) {
+				const u8 *sel = NULL;
+				u32 sel_hash = 0u;
+				u32 hit;
+
+				bk->fp[free_way] = qfp;
+				bk->mask_ptr[free_way] = ix->mask[0].ptr;
+				bk->mask_hash[free_way] = ix->mask[0].hash;
+				bk->mask_len[free_way] = 11u;
+				ix->bucket_ent[pos * DIR_BUCKET_WAYS + free_way] =
+					1u;
+
+				hit = dir_index_lookup_mask(ix, grp, qhash,
+							    qlen, qhead, qtail,
+							    0ull, q, qhash,
+							    &sel, &sel_hash);
+				CHECK(hit == 0u && sel == q &&
+					      sel_hash == qhash,
+				      "dir_index_lookup_mask rejects synthetic cross-length fp collision");
+				CHECK(dir_index_hidden(ix, 123u, qhash, qlen,
+						       qhead, qtail,
+						       0ull) == DIR_HIT_NONE,
+				      "dir_index_hidden rejects synthetic cross-length fp collision");
+
+				bk->fp[free_way] = 0ull;
+				bk->mask_ptr[free_way] = NULL;
+				bk->mask_hash[free_way] = 0u;
+				bk->mask_len[free_way] = 0u;
+				ix->bucket_ent[pos * DIR_BUCKET_WAYS + free_way] =
+					0u;
+			}
+		}
+	}
+
+	reset_all();
+	dir_guard_remove_all();
+	memcpy(g_test_token, g_default_token, sizeof(g_test_token));
+}
+
 static const struct {
 	const char *id;
 	void (*fn)(void);
@@ -2488,6 +2780,7 @@ static const struct {
 	{ "shared-iop", scenario_shared_iop },
 	{ "leak", scenario_leak },
 	{ "leak-device", scenario_leak_device },
+	{ "degenerate-tokens", scenario_degenerate_tokens },
 };
 
 int main(int argc, char **argv)

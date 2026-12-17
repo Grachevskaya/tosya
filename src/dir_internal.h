@@ -50,15 +50,16 @@ struct dir_names {
 };
 
 /*
- * 64-byte cache-line-aligned 3-way bucket with inline mask_ptr/mask_hash.
- * Every lookup reads exactly one cache line and compares all 3 fingerprints
- * branchlessly.
+ * 64-byte cache-line-aligned 3-way bucket with inline mask_ptr, mask_hash, and
+ * mask_len. Every lookup reads one cache line and compares all 3 fingerprints
+ * and lengths branchlessly.
  */
 struct dir_bucket {
 	u64 fp[DIR_BUCKET_WAYS]; // 0 = empty, non-zero = 64-bit fingerprint
 	const u8 *mask_ptr[DIR_BUCKET_WAYS];
 	u32 mask_hash[DIR_BUCKET_WAYS];
-	u32 pad;
+	u8 mask_len[DIR_BUCKET_WAYS];
+	u8 pad;
 };
 
 struct dir_mask_val {
@@ -70,8 +71,8 @@ struct dir_mask_val {
 /*
  * Per-parent single-cacheline 3-way index (single RCU allocation).
  * Keyed by the VFS salted full_name_hash(parent, name) so fast-path queries
- * reuse nd->last.hash directly; each 64-byte bucket embeds mask_ptr + mask_hash
- * to avoid a second dependent memory read on hit or miss.
+ * reuse nd->last.hash directly; each 64-byte bucket embeds mask_ptr, mask_hash,
+ * and mask_len to avoid a second dependent memory read on hit or miss.
  */
 struct dir_index {
 	u64 key0;
@@ -227,59 +228,50 @@ static inline u64 dir_mix64(u64 x)
 	return x ^ (x >> 31);
 }
 
-/* 128-bit multiply-fold (wyhash wymix): full 64-bit bidirectional avalanche. */
-static inline u64 dir_mum(u64 a, u64 b)
-{
-	const unsigned __int128 p = (unsigned __int128)a * (unsigned __int128)b;
-
-	return (u64)p ^ (u64)(p >> 64);
-}
-
 /*
- * Fixed-trip fold over middle bytes [8, len - 8) when len > 16.
+ * Fixed-trip fold over middle bytes [8, len - 8) when 16 < len <= TOSYA_NAME_MAX.
  * Iteration count depends strictly on @len, independent of name contents.
  */
 static inline u64 dir_mid_fold(const u8 *name, u32 len, u64 seed)
 {
-	u64 k0, k1, acc;
+	u64 acc;
 	u32 pos;
 
-	if (len <= 16u)
+	if (len <= 16u || unlikely(len > TOSYA_NAME_MAX))
 		return 0ull;
-	k0 = seed ^ 0x9e3779b97f4a7c15ull;
-	k1 = seed ^ 0xbf58476d1ce4e5b9ull;
-	acc = dir_mum(k0, (u64)len ^ k1);
+	acc = seed ^ ((u64)len * 0x9e3779b97f4a7c15ull);
 	for (pos = 8u; pos + 8u <= len - 8u; pos += 8u) {
 		u64 w;
 
 		memcpy(&w, name + pos, sizeof(w));
-		acc = dir_mum(acc ^ w, k0);
+		acc = dir_mix64(acc ^ w);
 	}
 	if (pos < len - 8u) {
 		u64 w;
 
 		memcpy(&w, name + len - 16u, sizeof(w));
-		acc = dir_mum(acc ^ w, k1);
+		acc = dir_mix64(acc ^ w ^ 0xbf58476d1ce4e5b9ull);
 	}
 	return acc;
 }
 
-/*
- * Two-stage keyed 128-bit multiply-fold (wyhash construction) over
- * (token, seed, grp, VFS hash, len, head8, tail8, mid) into a non-zero 64-bit
- * fingerprint. Separate (head8, tail8) and (hl, mid) lanes prevent linear
- * cancellation and execute in parallel on out-of-order ARM64 cores.
- */
+// Fold (token, seed, grp, VFS hash, len, head8, tail8, mid) into a non-zero 64-bit fingerprint.
 static inline u64 dir_fp_make(u64 key0, u64 key1, u64 ph_a, u32 grp, u32 hash,
 			      u32 len, u64 head8, u64 tail8, u64 mid)
 {
 	const u64 hl = ((u64)len << 32) | hash;
-	const u64 s0 = (key0 ^ 0x9e3779b97f4a7c15ull) ^
-		       ((u64)(grp + 1u) * ph_a);
-	const u64 s1 = (key1 ^ 0xbf58476d1ce4e5b9ull) ^ ph_a;
-	const u64 a = dir_mum(head8 ^ s0, tail8 ^ s1);
-	const u64 b = dir_mum(hl ^ s1, mid ^ s0);
-	const u64 fp = dir_mum(a ^ s0, b ^ s1);
+	const u64 a_in = ((key0 ^ head8) * 0x9e3779b97f4a7c15ull) ^ hl ^
+			 ((tail8 << 17) | (tail8 >> 47)) ^
+			 ((u64)(grp + 1u) * ph_a) ^ mid;
+	const u64 b_in =
+		((key1 ^ tail8) * 0xbf58476d1ce4e5b9ull) ^
+		(hl * 0x94d049bb133111ebull) ^ ((head8 << 31) | (head8 >> 33)) ^
+		(ph_a ^ ((u64)(grp + 1u) << 32)) ^ ((mid << 13) | (mid >> 51));
+	const u64 a = dir_mix64(a_in) | 1ull;
+	const u64 b = dir_mix64(b_in) | 1ull;
+	const unsigned __int128 prod =
+		(unsigned __int128)a * (unsigned __int128)b;
+	const u64 fp = (u64)prod ^ (u64)(prod >> 64);
 
 	return fp != 0ull ? fp : 1ull;
 }
@@ -335,8 +327,8 @@ static inline u32 dir_bucket_pos(const struct dir_index *ix, u64 fp)
 }
 
 /*
- * Branchless single-cacheline 3-way lookup: selects mask_ptr and mask_hash
- * directly from the 64-byte bucket and returns 1 on hit, 0 on miss.
+ * Branchless single-cacheline 3-way lookup: matches (fp, mask_len) and selects
+ * mask_ptr and mask_hash from the 64-byte bucket (returns 1 on hit, 0 on miss).
  */
 static inline u32 dir_index_lookup_mask(const struct dir_index *ix, u32 grp,
 					u32 hash, u32 len, u64 head8, u64 tail8,
@@ -350,21 +342,27 @@ static inline u32 dir_index_lookup_mask(const struct dir_index *ix, u32 grp,
 	const unsigned long m0 = 0ul - (unsigned long)(bk->fp[0] == fp);
 	const unsigned long m1 = 0ul - (unsigned long)(bk->fp[1] == fp);
 	const unsigned long m2 = 0ul - (unsigned long)(bk->fp[2] == fp);
-	const unsigned long hit = m0 | m1 | m2;
+	const unsigned long w0 =
+		m0 & (0ul - (unsigned long)((u32)bk->mask_len[0] == len));
+	const unsigned long w1 =
+		m1 & (0ul - (unsigned long)((u32)bk->mask_len[1] == len));
+	const unsigned long w2 =
+		m2 & (0ul - (unsigned long)((u32)bk->mask_len[2] == len));
+	const unsigned long hit = w0 | w1 | w2;
 
-	*mask_bytes = (const u8 *)(((unsigned long)bk->mask_ptr[0] & m0) |
-				   ((unsigned long)bk->mask_ptr[1] & m1) |
-				   ((unsigned long)bk->mask_ptr[2] & m2) |
+	*mask_bytes = (const u8 *)(((unsigned long)bk->mask_ptr[0] & w0) |
+				   ((unsigned long)bk->mask_ptr[1] & w1) |
+				   ((unsigned long)bk->mask_ptr[2] & w2) |
 				   ((unsigned long)orig_name & ~hit));
-	*mask_hash = (bk->mask_hash[0] & (u32)m0) |
-		     (bk->mask_hash[1] & (u32)m1) |
-		     (bk->mask_hash[2] & (u32)m2) | (orig_hash & ~(u32)hit);
+	*mask_hash = (bk->mask_hash[0] & (u32)w0) |
+		     (bk->mask_hash[1] & (u32)w1) |
+		     (bk->mask_hash[2] & (u32)w2) | (orig_hash & ~(u32)hit);
 	return (u32)(hit != 0ul);
 }
 
 #ifndef __KERNEL__
 /* Host-test entry index lookup; returns entry index or DIR_HIT_NONE. */
-static inline u32 dir_index_lookup(const struct dir_index *ix, u64 fp)
+static inline u32 dir_index_lookup(const struct dir_index *ix, u64 fp, u32 len)
 {
 	const u32 pos = dir_bucket_pos(ix, fp);
 	const struct dir_bucket *bk = &ix->bucket[pos];
@@ -372,7 +370,7 @@ static inline u32 dir_index_lookup(const struct dir_index *ix, u64 fp)
 	u32 k;
 
 	for (k = 0; k < DIR_BUCKET_WAYS; k++) {
-		if (bk->fp[k] == fp)
+		if (bk->fp[k] == fp && (u32)bk->mask_len[k] == len)
 			return ents[k] - 1u;
 	}
 	return DIR_HIT_NONE;
@@ -390,7 +388,8 @@ static inline u32 dir_index_hidden(const struct dir_index *ix, u32 app,
 		return DIR_HIT_NONE;
 	return dir_index_lookup(ix,
 				dir_fp_make(ix->key0, ix->key1, ix->ph_a, grp,
-					    hash, len, head8, tail8, mid));
+					    hash, len, head8, tail8, mid),
+				len);
 }
 #endif
 

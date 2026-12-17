@@ -65,9 +65,9 @@ struct dir_ent_meta {
 	u32 len;
 };
 
-/* Insert one (fp, mask_ptr, mask_hash, ent) into its single 3-way bucket. */
+/* Insert one (fp, mask_ptr, mask_hash, mask_len, ent) into its single 3-way bucket. */
 static bool dir_bucket_insert(struct dir_index *ix, u64 fp, const u8 *mask_ptr,
-			      u32 mask_hash, u32 ent)
+			      u32 mask_hash, u32 mask_len, u32 ent)
 {
 	const u32 pos = dir_bucket_pos(ix, fp);
 	struct dir_bucket *bk = &ix->bucket[pos];
@@ -80,6 +80,7 @@ static bool dir_bucket_insert(struct dir_index *ix, u64 fp, const u8 *mask_ptr,
 			bk->fp[k] = fp;
 			bk->mask_ptr[k] = mask_ptr;
 			bk->mask_hash[k] = mask_hash;
+			bk->mask_len[k] = (u8)mask_len;
 #ifndef __KERNEL__
 			ix->bucket_ent[pos * DIR_BUCKET_WAYS + k] = ent + 1u;
 #else
@@ -371,7 +372,7 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 					   m->mid);
 
 		if (!dir_bucket_insert(ix, fp, masks[ent].ptr, masks[ent].hash,
-				       ent))
+				       m->len, ent))
 			return DIR_FILL_RETRY;
 	}
 	return DIR_FILL_OK;
@@ -393,6 +394,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 
 #ifdef __KERNEL__
 	BUILD_BUG_ON(sizeof(struct dir_bucket) != 64);
+	BUILD_BUG_ON(TOSYA_NAME_MAX > 255u);
 #endif
 
 	if (meta == NULL || tmp_masks == NULL ||
