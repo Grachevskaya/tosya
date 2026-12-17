@@ -241,13 +241,14 @@ static inline u64 dir_mum(u64 a, u64 b)
  */
 static inline u64 dir_mid_fold(const u8 *name, u32 len, u64 seed)
 {
-	const u64 k0 = seed ^ 0x9e3779b97f4a7c15ull;
-	const u64 k1 = seed ^ 0xbf58476d1ce4e5b9ull;
-	u64 acc = dir_mum(k0, (u64)len ^ k1);
+	u64 k0, k1, acc;
 	u32 pos;
 
 	if (len <= 16u)
 		return 0ull;
+	k0 = seed ^ 0x9e3779b97f4a7c15ull;
+	k1 = seed ^ 0xbf58476d1ce4e5b9ull;
+	acc = dir_mum(k0, (u64)len ^ k1);
 	for (pos = 8u; pos + 8u <= len - 8u; pos += 8u) {
 		u64 w;
 
