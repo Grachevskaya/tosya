@@ -260,12 +260,12 @@ static inline u64 dir_fp_make(u64 key0, u64 key1, u64 ph_a, u32 grp, u32 hash,
 			      u32 len, u64 head8, u64 tail8, u64 mid)
 {
 	const u64 hl = ((u64)len << 32) | hash;
-	const u64 a = ((key0 ^ 0x9e3779b97f4a7c15ull) ^ hl ^ head8 ^
-		       ((u64)(grp + 1u) * ph_a) ^ mid) |
-		      1ull;
-	const u64 b = ((key1 ^ ph_a) ^ tail8 ^ ((head8 << 1) | (head8 >> 63)) ^
-		       (hl >> 32) ^ ((mid << 13) | (mid >> 51))) |
-		      1ull;
+	const u64 g = (u64)(grp + 1u) * ph_a;
+	const u64 a = (key0 ^ 0x9e3779b97f4a7c15ull) ^ hl ^ head8 ^
+		      ((tail8 << 17) | (tail8 >> 47)) ^ g ^ mid;
+	const u64 b = (key1 ^ ph_a) ^ tail8 ^ ((head8 << 1) | (head8 >> 63)) ^
+		      ((hl << 32) | (hl >> 32)) ^ ((g << 29) | (g >> 35)) ^
+		      ((mid << 13) | (mid >> 51));
 	const unsigned __int128 prod =
 		(unsigned __int128)a * (unsigned __int128)b;
 	const u64 fp = (u64)prod ^ (u64)(prod >> 64);
